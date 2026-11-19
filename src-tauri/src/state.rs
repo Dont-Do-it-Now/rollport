@@ -974,7 +974,14 @@ pub struct State {
     /// The folder each phone imports into, by `phone_key`. Taking a phone
     /// opens its folder; one never seen is offered the folder in use.
     pub folders: HashMap<String, PathBuf>,
+    /// When the last copy lost its phone. A cable that blinks for a moment
+    /// should not need a person to press Continue; one put back much later
+    /// was taken out on purpose.
+    pub unplugged_at: Option<std::time::Instant>,
 }
+
+/// How long after an unplug the same phone coming back continues on its own.
+pub const RESUME_WITHIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 impl State {
     /// Nothing plugged in, nothing chosen, nothing counted.
@@ -986,6 +993,7 @@ impl State {
             folder: Folder::Unset { suggested: None },
             range: Range::Everything,
             folders: HashMap::new(),
+            unplugged_at: None,
         }
     }
 
@@ -1298,6 +1306,27 @@ impl State {
         }
     }
 
+    /// Whether to continue a copy whose phone left, now that the same phone
+    /// is back and read: once, and only soon after it left.
+    pub fn auto_resume(&mut self) -> bool {
+        let soon = self
+            .unplugged_at
+            .is_some_and(|at| at.elapsed() < RESUME_WITHIN);
+
+        if !matches!(&self.run, Some(Run::Finished(report)) if matches!(report.end, End::Unplugged))
+            || !self.resumable()
+            || !matches!(
+                self.phone.as_ref().and_then(|phone| phone.roll.as_ref()),
+                Some(Roll::Done { .. })
+            )
+        {
+            return false;
+        }
+
+        self.unplugged_at = None;
+        soon
+    }
+
     /// The report is of the phone we are on, and that run did not do all of it.
     fn resumable(&self) -> bool {
         self.awaited().is_some_and(|udid| self.on(udid))
@@ -1472,6 +1501,7 @@ impl State {
         let unplugged = self.phone.is_none()
             && (matches!(report.end, End::Stopped) || report.trouble.is_some())
             && !matches!(report.end, End::Full | End::Failed { .. });
+        self.unplugged_at = unplugged.then(std::time::Instant::now);
         let report = if unplugged {
             Report {
                 end: End::Unplugged,
@@ -2287,6 +2317,28 @@ mod tests {
             state.view().source,
             Source::Listed { chosen: Some(Device::Waiting { ref udid, .. }), .. } if udid == "a"
         ));
+    }
+
+    /// The phone back and read soon after it left: the copy goes on by itself,
+    /// once. Long after, it waits for Continue.
+    #[test]
+    fn a_phone_back_soon_continues_by_itself() {
+        let mut state = state(vec![phone("a")]);
+        pulled(&mut state, End::Stopped);
+
+        state.devices(listed(vec![phone("a")]));
+        read(&mut state, vec![media("/DCIM/100APPLE/IMG_0001.HEIC", 1)]);
+        assert!(state.auto_resume());
+        assert!(!state.auto_resume());
+
+        let mut state = state(vec![phone("a")]);
+        pulled(&mut state, End::Stopped);
+        state.unplugged_at = std::time::Instant::now().checked_sub(RESUME_WITHIN);
+
+        state.devices(listed(vec![phone("a")]));
+        read(&mut state, vec![media("/DCIM/100APPLE/IMG_0001.HEIC", 1)]);
+        assert!(!state.auto_resume());
+        assert!(reported(&state));
     }
 
     #[test]

@@ -238,6 +238,11 @@ fn read_roll(app: &AppHandle, reading: Option<Reading>) {
             .await;
 
             if !with(&app, |state| state.roll_read(ticket, walked)) {
+                // A cable that blinked: the same phone is back and read, so
+                // its copy goes on without waiting for Continue.
+                if lock(&app).auto_resume() {
+                    start_import(app.clone()).await;
+                }
                 return;
             }
 
