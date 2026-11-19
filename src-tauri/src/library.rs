@@ -437,6 +437,24 @@ impl Library {
             .doing("cannot record the import")
     }
 
+    /// Many files in one transaction. Each commit on a network drive is a
+    /// journal made, synced and deleted over the wire: close to a second, which
+    /// one commit per file made the whole import's pace.
+    pub fn record_all(&self, files: &[&Media]) -> Result<(), String> {
+        if files.is_empty() {
+            return Ok(());
+        }
+
+        let batch = self
+            .0
+            .unchecked_transaction()
+            .doing("cannot record the import")?;
+        for file in files {
+            self.record(file)?;
+        }
+        batch.commit().doing("cannot record the import")
+    }
+
     /// One of the folder's own answers about importing, or None where it has
     /// never been asked. Opening a folder to see what it says is not the same
     /// as answering for it: the first import writes both answers down, and

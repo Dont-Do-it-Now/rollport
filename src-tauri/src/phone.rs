@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     future::Future,
     io::{BufRead, BufReader, Write},
@@ -841,6 +841,9 @@ const WORKERS: usize = 4;
 const ATTEMPTS: u32 = 3;
 const BACKOFF: Duration = Duration::from_millis(250);
 const METADATA_PROGRESS_BATCH: usize = 100;
+/// Records are committed this many at a time, or this often, whichever first.
+const RECORD_BATCH: usize = 100;
+const RECORD_EVERY: Duration = Duration::from_secs(3);
 
 /// ExifTool processes run side by side, one per worker. They rewrite files in
 /// the local staging folder, never on the destination: on a network drive
@@ -1194,6 +1197,8 @@ pub async fn copy_all(
                 .unwrap_or_else(crate::state::default_layout);
 
             sweep(&destination);
+            // And what a killed run left in the staging folder.
+            sweep(&std::env::temp_dir().join("rollport"));
 
             Ok::<_, String>((library, layout, lock))
         }
@@ -1240,8 +1245,14 @@ pub async fn copy_all(
     let mut fatal = None;
     let mut full = false;
     let mut metadata_done = Vec::new();
+    // Files waiting to be recorded, committed together. One left unrecorded
+    // by a crash is on disk, and the next run records it as already there.
+    let mut pending: Vec<&Media> = Vec::new();
+    let mut flushed = Instant::now();
 
     let timing = Arc::new(Timing::default());
+    // Folders this run has made or found, asked of the disk once each.
+    let made = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
     let cursor = Arc::new(AtomicUsize::new(0));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut pool = tokio::task::JoinSet::new();
@@ -1261,7 +1272,7 @@ pub async fn copy_all(
             held.clone(),
             metadata.clone(),
         );
-        let timing = timing.clone();
+        let (timing, made) = (timing.clone(), made.clone());
         let (udid, destination, layout) =
             (udid.to_string(), destination.to_path_buf(), layout.clone());
 
@@ -1307,6 +1318,7 @@ pub async fn copy_all(
                         metadata_settings,
                         index < metadata_count,
                         &timing,
+                        &made,
                     )
                     .await;
 
@@ -1362,7 +1374,8 @@ pub async fn copy_all(
                     latest = Some(file.path.clone());
                 }
 
-                library.record(file)
+                pending.push(file);
+                Ok(())
             }
             // It was already on disk but the folder had never been told.
             // Recording it is what stops it being offered as new for ever.
@@ -1370,7 +1383,8 @@ pub async fn copy_all(
                 if index < metadata_count {
                     updated += 1;
                 }
-                library.record(file)
+                pending.push(file);
+                Ok(())
             }
             // A folder that cannot be written to is the end of the run: every
             // file left would fail the same way, three times each, with a
@@ -1391,6 +1405,14 @@ pub async fn copy_all(
                 Ok(())
             }
         };
+        let recorded = recorded.and_then(|()| {
+            if pending.len() >= RECORD_BATCH || flushed.elapsed() >= RECORD_EVERY {
+                flushed = Instant::now();
+                library.record_all(&std::mem::take(&mut pending))
+            } else {
+                Ok(())
+            }
+        });
         Timing::add(&timing.record, recording);
 
         if done % TIMING_EVERY == 0 {
@@ -1471,6 +1493,10 @@ pub async fn copy_all(
                 cancel.load(Ordering::Relaxed),
             );
         }
+    }
+
+    if let Err(reason) = library.record_all(&pending) {
+        fatal.get_or_insert(reason);
     }
 
     if !metadata_done.is_empty()
@@ -1714,6 +1740,7 @@ async fn copy(
     metadata_settings: MetadataSettings,
     metadata_existing: bool,
     timing: &Arc<Timing>,
+    made: &Mutex<HashSet<PathBuf>>,
 ) -> Result<Copied, Failed> {
     let mut at = Instant::now();
     let name = name_of(&file.path);
@@ -1731,8 +1758,19 @@ async fn copy(
     let target = destination.join(rendered);
 
     // A layout with slashes in it means folders that may not exist yet.
+    // Asked once per folder per run: on a network drive each question is a
+    // trip, and every file in a folder would ask it again.
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).on_disk("cannot make the folder")?;
+        let known = made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(parent);
+        if !known {
+            fs::create_dir_all(parent).on_disk("cannot make the folder")?;
+            made.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(parent.to_path_buf());
+        }
     }
 
     // The name is derived from the file, so a file we copied before lands on
@@ -1871,11 +1909,17 @@ async fn copy(
         Timing::add(&timing.write, at);
 
         // What the disk holds, not what the phone sent.
-        Ok(sink
-            .metadata()
-            .await
-            .on_disk("cannot write the file")?
-            .len())
+        let sink = sink.into_std().await;
+        let written = sink.metadata().on_disk("cannot write the file")?.len();
+
+        // The photo is from when it was taken, not from when it was copied.
+        // Set through the handle already open: reopening the file by name is
+        // three more trips to a network drive. A staged file gets its date
+        // once it reaches the folder.
+        if staged.is_none() {
+            let _ = sink.set_modified(SystemTime::from(file.mtime.and_utc()));
+        }
+        Ok(written)
     }
     .await;
 
@@ -1911,30 +1955,105 @@ async fn copy(
             .await
             .on_disk("cannot write the file")?;
         room_held.wrote(copied);
+        let _ = fs::File::options()
+            .write(true)
+            .open(&partial)
+            .and_then(|done| done.set_modified(SystemTime::from(file.mtime.and_utc())));
         at = Timing::add(&timing.stage, at);
     }
 
     // Only a whole file gets the real name.
+    publish(&partial, target).await?;
+
+    clean.0 = None;
+    Timing::add(&timing.publish, at);
+
+    Ok(Copied::Fetched)
+}
+
+/// Gives a whole file its real name, or the first free one after it
+/// (`claim`'s _1, _2), in one step: a rename that refuses to replace a name
+/// already taken. Claiming the name first and then renaming over it is
+/// four trips to a network drive for what this does in one.
+#[cfg(windows)]
+async fn publish(partial: &Path, target: PathBuf) -> Result<PathBuf, Failed> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<u16>>()
+    };
+    let from = wide(partial);
+    let mut volatile = 0;
+    let mut n = 0;
+
+    loop {
+        let candidate = numbered(&target, n);
+        let to = wide(&candidate);
+
+        // No MOVEFILE_REPLACE_EXISTING: a taken name is an error, not a loss.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+            return Ok(candidate);
+        }
+
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            // ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
+            Some(80 | 183) => n += 1,
+            // ERROR_FILE_INVALID: a mounted cloud drive (RaiDrive and the
+            // like) still uploading the file it was just handed. Waiting is
+            // the cure; after that it is this file that failed, not the
+            // folder, and the run goes on.
+            Some(1006) if volatile < RENAME_PATIENCE => {
+                volatile += 1;
+                tokio::time::sleep(BACKOFF * volatile).await;
+            }
+            Some(1006) => {
+                return Err(Failed::File(
+                    "the drive kept the file busy after it was written (Windows error 1006)".into(),
+                ));
+            }
+            _ => return Err::<PathBuf, _>(error).on_disk("cannot rename the file"),
+        }
+    }
+}
+
+/// Tries at a rename a cloud drive is still busy with, each waiting longer:
+/// about eleven seconds in all.
+#[cfg(windows)]
+const RENAME_PATIENCE: u32 = 9;
+
+#[cfg(not(windows))]
+async fn publish(partial: &Path, target: PathBuf) -> Result<PathBuf, Failed> {
     let target = claim(target)?;
 
-    if let Err(reason) = fs::rename(&partial, &target).on_disk("cannot rename the file") {
+    if let Err(reason) = fs::rename(partial, &target).on_disk("cannot rename the file") {
         // The name was reserved for a file that never made it.
         let _ = fs::remove_file(&target);
         return Err(reason);
     }
 
-    clean.0 = None;
+    Ok(target)
+}
 
-    // The photo is from when it was taken, not from when it was copied. Set on
-    // the real name: a scratch file with an old date looks abandoned to the
-    // sweep of another window.
-    let _ = fs::File::options()
-        .write(true)
-        .open(&target)
-        .and_then(|done| done.set_modified(SystemTime::from(file.mtime.and_utc())));
-    Timing::add(&timing.publish, at);
+/// The target itself, then the target suffixed _1, _2 and so on.
+fn numbered(target: &Path, n: usize) -> PathBuf {
+    if n == 0 {
+        return target.to_path_buf();
+    }
 
-    Ok(Copied::Fetched)
+    let stem = target.file_stem().unwrap_or_default().to_string_lossy();
+    let mut name = format!("{stem}_{n}");
+
+    if let Some(extension) = target.extension() {
+        name.push('.');
+        name.push_str(&extension.to_string_lossy());
+    }
+
+    target.with_file_name(name)
 }
 
 fn existing_target(
@@ -2033,28 +2152,10 @@ impl Drop for Held<'_> {
 /// the file, not by finding the name free: two workers asking the same question
 /// a moment apart both hear yes, and the second one lands on the first one's
 /// photo. Creating it is the question and the answer in one step.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn claim(target: PathBuf) -> Result<PathBuf, Failed> {
-    let stem = target
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let extension = target.extension().map(|e| e.to_string_lossy().into_owned());
-
     for n in 0.. {
-        let candidate = match n {
-            0 => target.clone(),
-            n => {
-                let mut name = format!("{stem}_{n}");
-
-                if let Some(extension) = &extension {
-                    name.push('.');
-                    name.push_str(extension);
-                }
-
-                target.with_file_name(name)
-            }
-        };
+        let candidate = numbered(&target, n);
 
         match fs::OpenOptions::new()
             .write(true)
