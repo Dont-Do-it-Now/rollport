@@ -51,6 +51,8 @@ const batch = (files: number, bytes = files * 1e6): Batch => ({
         screenshots: 0,
         videos: 0,
         slowMotion: 0,
+        favorites: 0,
+        hidden: 0,
     },
     newest: [],
 })
@@ -69,7 +71,11 @@ const read = (fresh: number, bytes?: number): Roll => ({
         screenshots: false,
         slowMotion: false,
         portraitOriginal: false,
+        favorites: false,
+        hidden: false,
     },
+    albums: [],
+    selectedAlbum: null,
 })
 const reading = (failed: string | null = null): Roll => ({
     roll: "reading",
@@ -93,6 +99,7 @@ const known: Extract<Flow["folder"], { folder: "known" }> = {
         camera: "fillMissing",
         title: "fillMissing",
     },
+    exportFormat: "original",
 }
 
 const flow = (changes: Partial<Flow> = {}): Flow => ({

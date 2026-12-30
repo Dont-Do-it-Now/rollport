@@ -16,10 +16,13 @@ use tauri::{
 };
 
 use library::{Library, read_folder};
-use phone::{copy_all, walk, watch};
+use phone::{
+    UploadReport, copy_all, set_allow_wifi as set_phone_allow_wifi, upload_files_to_phone,
+    walk_with_albums, watch,
+};
 use state::{
-    End, Flow, Folder, FolderFacts, Import, MediaSelection, MetadataSettings, Next, Range, Reading,
-    Report, Roll, State, Takes,
+    BrowsePage, End, ExportFormat, Flow, Folder, FolderFacts, Import, MediaSelection,
+    MetadataSettings, Next, Range, Reading, Report, Roll, State, Takes,
 };
 
 trait Context<T> {
@@ -233,11 +236,18 @@ fn read_roll(app: &AppHandle, reading: Option<Reading>) {
         loop {
             let walked = guarded(spawn({
                 let (app, udid) = (app.clone(), udid.clone());
-                async move { walk(&app, &udid, ticket).await }
+                async move { walk_with_albums(&app, &udid, ticket).await }
             }))
             .await;
 
-            if !with(&app, |state| state.roll_read(ticket, walked)) {
+            let (media_res, albums, album_paths) = match walked {
+                Ok(result) => (Ok(result.media), result.albums, result.album_paths),
+                Err(err) => (Err(err), Vec::new(), HashMap::new()),
+            };
+
+            if !with(&app, |state| {
+                state.roll_read_with_albums(ticket, media_res, albums, album_paths)
+            }) {
                 // A cable that blinked: the same phone is back and read, so
                 // its copy goes on without waiting for Continue.
                 if lock(&app).auto_resume() {
@@ -260,14 +270,7 @@ const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[tauri::command]
 async fn start_import(app: AppHandle) {
-    let Some(Import {
-        udid,
-        path,
-        settings,
-        media,
-        metadata,
-        cancel,
-    }) = with(&app, |state| {
+    let Some(import) = with(&app, |state| {
         let import = state.start_import()?;
 
         Remembered::change(&app, |remembered| {
@@ -275,16 +278,58 @@ async fn start_import(app: AppHandle) {
         });
 
         Some(import)
-    })
-    else {
+    }) else {
         return;
     };
+
+    run_import(app, import).await;
+}
+
+#[tauri::command]
+async fn start_selected_import(paths: Vec<String>, app: AppHandle) {
+    let Some(import) = with(&app, |state| {
+        let import = state.start_selected_import(paths)?;
+
+        Remembered::change(&app, |remembered| {
+            remembered.folders = state.folders.clone()
+        });
+
+        Some(import)
+    }) else {
+        return;
+    };
+
+    run_import(app, import).await;
+}
+
+async fn run_import(app: AppHandle, import: Import) {
+    let Import {
+        udid,
+        path,
+        settings,
+        media,
+        metadata,
+        album_names,
+        cancel,
+    } = import;
 
     // Guarded, so a panic ends the run as a failure. Otherwise the run stays
     // copying for ever, everything is refused, and Stop reaches nothing.
     let run = guarded(spawn({
         let (app, path, udid) = (app.clone(), path.clone(), udid.clone());
-        async move { copy_all(&app, &udid, &path, media, metadata, settings, &cancel).await }
+        async move {
+            copy_all(
+                &app,
+                &udid,
+                &path,
+                media,
+                metadata,
+                album_names,
+                settings,
+                &cancel,
+            )
+            .await
+        }
     }))
     .await;
 
@@ -569,6 +614,72 @@ async fn set_metadata_options(metadata: MetadataSettings, app: AppHandle) {
     if let Some(path) = changed {
         let _ = spawn_blocking(move || Library::open(&path)?.clear_metadata_progress()).await;
     }
+}
+
+#[tauri::command]
+async fn set_export_format(format: ExportFormat, app: AppHandle) {
+    let changed = with(&app, |state| state.set_export_format(format));
+    write_settings(&app, changed).await;
+}
+
+#[tauri::command]
+async fn set_album_filter(album_id: Option<i64>, app: AppHandle) {
+    with(&app, |state| state.set_album_filter(album_id));
+}
+
+#[tauri::command]
+async fn set_allow_wifi(allow: bool, app: AppHandle) {
+    set_phone_allow_wifi(allow);
+    with(&app, |state| state.set_allow_wifi(allow));
+}
+
+#[tauri::command]
+async fn browse_media(
+    album_id: Option<i64>,
+    favorites_only: bool,
+    offset: usize,
+    limit: usize,
+    app: AppHandle,
+) -> BrowsePage {
+    lock(&app).browse(album_id, favorites_only, offset, limit)
+}
+
+#[tauri::command]
+async fn pick_files_to_send() -> Vec<String> {
+    let Some(files) = rfd::AsyncFileDialog::new()
+        .set_title("Choose photos or files to send to iPhone")
+        .pick_files()
+        .await
+    else {
+        return Vec::new();
+    };
+
+    files
+        .into_iter()
+        .map(|file| file.path().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[tauri::command]
+async fn send_files_to_phone(
+    paths: Vec<String>,
+    remote_dir: Option<String>,
+    app: AppHandle,
+) -> Result<UploadReport, String> {
+    let udid = {
+        let state = lock(&app);
+        if state.copying() {
+            return Err("Wait until the current import finishes.".into());
+        }
+        state
+            .phone
+            .as_ref()
+            .map(|phone| phone.udid.clone())
+            .ok_or_else(|| "No iPhone is connected.".to_string())?
+    };
+
+    let target_dir = remote_dir.unwrap_or_else(|| "/Rollport".to_string());
+    upload_files_to_phone(&udid, paths, &target_dir).await
 }
 
 /// Say what this folder names files, or hear why it cannot.
@@ -876,12 +987,19 @@ pub fn run() {
             choose_destination,
             use_suggested_destination,
             start_import,
+            start_selected_import,
             cancel_import,
             dismiss_import,
             set_range,
             set_takes,
             set_media_options,
             set_metadata_options,
+            set_export_format,
+            set_album_filter,
+            set_allow_wifi,
+            browse_media,
+            pick_files_to_send,
+            send_files_to_phone,
             set_layout,
             rescan,
             reveal_destination,

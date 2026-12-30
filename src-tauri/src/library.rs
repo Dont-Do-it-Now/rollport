@@ -6,7 +6,9 @@ use std::{
 
 use crate::{
     Context,
-    state::{FolderFacts, Media, Range, Settings, Takes, default_layout, local, render},
+    state::{
+        ExportFormat, FolderFacts, Media, Range, Settings, Takes, default_layout, local, render,
+    },
 };
 
 /// Identity is where it lived on the phone, its size, and the whole second it
@@ -57,8 +59,9 @@ pub fn read_folder(path: &Path) -> Result<FolderFacts, String> {
         return Ok(plain);
     }
 
-    let (keys, last) = keys(path)?;
+    // Opened once: on a mounted cloud drive every open reads the file again.
     let library = Library::open(path)?;
+    let (keys, last) = keys_in(path, &library)?;
     let metadata_keys = library.metadata_keys()?;
 
     Ok(FolderFacts {
@@ -70,6 +73,9 @@ pub fn read_folder(path: &Path) -> Result<FolderFacts, String> {
             takes: Takes::read(library.setting("takes")?.unwrap_or_default()),
             metadata: serde_json::from_str(&library.setting("metadata")?.unwrap_or_default())
                 .unwrap_or_default(),
+            export_format: ExportFormat::read(
+                library.setting("export_format")?.unwrap_or_default(),
+            ),
         },
         ..plain
     })
@@ -80,13 +86,16 @@ pub fn read_folder(path: &Path) -> Result<FolderFacts, String> {
 ///
 /// An error is not an empty set: "not imported" would fetch every file again
 /// under a `_1` name.
+#[cfg(test)]
 fn keys(folder: &Path) -> Result<(HashSet<Key>, Option<i64>), String> {
     if !Library::claimed(folder)? {
         return Ok((HashSet::new(), None));
     }
 
-    let library = Library::open(folder)?;
+    keys_in(folder, &Library::open(folder)?)
+}
 
+fn keys_in(folder: &Path, library: &Library) -> Result<(HashSet<Key>, Option<i64>), String> {
     // CAST floors the CLI's float to the second, as `key` does.
     let layout = library.setting("layout")?.unwrap_or_else(default_layout);
     let stored = library
@@ -189,19 +198,16 @@ fn local_files(
         let mut local = Vec::new();
         for entry in entries {
             let entry = entry.doing("cannot inspect destination folder")?;
-            let Some(stem) = entry
-                .path()
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .map(str::to_lowercase)
-            else {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
                 continue;
             };
-            let extension = entry
-                .path()
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .map(str::to_lowercase);
+            let (raw_stem, raw_ext) = match name.rsplit_once('.') {
+                Some((s, e)) if !s.is_empty() => (s, Some(e)),
+                _ => (name, None),
+            };
+            let stem = raw_stem.to_lowercase();
+            let extension = raw_ext.map(str::to_lowercase);
             let relevant = expected
                 .get(parent)
                 .is_some_and(|targets| expected_file(targets, &stem, &extension));
@@ -284,7 +290,7 @@ pub fn new<'a>(
 /// mode, which does not work over a network file system, and a copy there can
 /// fail halfway when the link drops.
 #[cfg(target_os = "macos")]
-fn on_network(path: &Path) -> bool {
+pub fn on_network(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
 
     let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -302,7 +308,7 @@ fn on_network(path: &Path) -> bool {
 /// The same question on Windows: a `\\server\share` path, or a drive letter
 /// mapped to one.
 #[cfg(windows)]
-fn on_network(path: &Path) -> bool {
+pub fn on_network(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     use windows_sys::Win32::{
         Storage::FileSystem::GetDriveTypeW, System::WindowsProgramming::DRIVE_REMOTE,
@@ -328,7 +334,7 @@ fn on_network(path: &Path) -> bool {
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn on_network(_: &Path) -> bool {
+pub fn on_network(_: &Path) -> bool {
     false
 }
 
@@ -393,6 +399,12 @@ impl Library {
              CREATE TABLE IF NOT EXISTS settings (
                  key   TEXT PRIMARY KEY,
                  value TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS metadata_done (
+                 afc_path TEXT NOT NULL,
+                 st_size  INTEGER NOT NULL,
+                 st_mtime INTEGER NOT NULL,
+                 PRIMARY KEY (afc_path, st_size, st_mtime)
              );",
         )
         .doing("cannot prepare rollport-library.db")?;
@@ -449,8 +461,21 @@ impl Library {
             .0
             .unchecked_transaction()
             .doing("cannot record the import")?;
-        for file in files {
-            self.record(file)?;
+        {
+            let mut stmt = self
+                .0
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO media (afc_path, st_size, st_mtime) VALUES (?1, ?2, ?3)",
+                )
+                .doing("cannot record the import")?;
+            for file in files {
+                stmt.execute(rusqlite::params![
+                    file.path,
+                    file.size as i64,
+                    file.mtime.and_utc().timestamp_micros() as f64 / 1e6
+                ])
+                .doing("cannot record the import")?;
+            }
         }
         batch.commit().doing("cannot record the import")
     }
@@ -501,30 +526,85 @@ impl Library {
             &serde_json::to_string(&settings.metadata)
                 .map_err(|error| format!("cannot encode metadata settings: {error}"))?,
         )?;
+        self.set("export_format", settings.export_format.stored())?;
 
         Ok(())
     }
 
     pub fn metadata_keys(&self) -> Result<HashSet<Key>, String> {
-        match self.setting("metadata_keys")? {
-            None => Ok(HashSet::new()),
-            Some(value) if value == "1" => Ok(HashSet::new()),
-            Some(value) => serde_json::from_str(&value)
-                .map_err(|error| format!("cannot decode metadata progress: {error}")),
+        let mut keys = self
+            .0
+            .prepare("SELECT afc_path, st_size, st_mtime FROM metadata_done")
+            .and_then(|mut sql| {
+                sql.query_map([], |row| {
+                    Ok((row.get(0)?, row.get::<_, i64>(1)? as u64, row.get(2)?))
+                })?
+                .collect::<Result<HashSet<Key>, _>>()
+            })
+            .doing("cannot read metadata progress")?;
+
+        // Backward compatibility: migrate legacy JSON stored in settings.
+        if let Some(value) = self.setting("metadata_keys")?
+            && value != "1"
+            && value != "[]"
+        {
+            let legacy: Vec<Key> = serde_json::from_str(&value)
+                .map_err(|error| format!("cannot decode metadata progress: {error}"))?;
+            if !legacy.is_empty() {
+                let batch = self
+                    .0
+                    .unchecked_transaction()
+                    .doing("cannot migrate metadata progress")?;
+                for (path, size, mtime) in &legacy {
+                    self.0
+                        .execute(
+                            "INSERT OR IGNORE INTO metadata_done (afc_path, st_size, st_mtime) VALUES (?1, ?2, ?3)",
+                            rusqlite::params![path, *size as i64, mtime],
+                        )
+                        .doing("cannot migrate metadata progress")?;
+                    keys.insert((path.clone(), *size, *mtime));
+                }
+                self.0
+                    .execute(
+                        "INSERT OR REPLACE INTO settings VALUES (?1, ?2)",
+                        rusqlite::params!["metadata_keys", "[]"],
+                    )
+                    .doing("cannot migrate metadata progress")?;
+                batch.commit().doing("cannot migrate metadata progress")?;
+            }
         }
+
+        Ok(keys)
     }
 
     pub fn mark_metadata_migrated(&self, keys: &[Key]) -> Result<(), String> {
-        let mut migrated = self.metadata_keys()?;
-        migrated.extend(keys.iter().cloned());
-        self.set(
-            "metadata_keys",
-            &serde_json::to_string(&migrated)
-                .map_err(|error| format!("cannot encode metadata progress: {error}"))?,
-        )
+        if keys.is_empty() {
+            return Ok(());
+        }
+
+        let batch = self
+            .0
+            .unchecked_transaction()
+            .doing("cannot record metadata progress")?;
+        {
+            let mut stmt = self
+                .0
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO metadata_done (afc_path, st_size, st_mtime) VALUES (?1, ?2, ?3)",
+                )
+                .doing("cannot record metadata progress")?;
+            for (path, size, mtime) in keys {
+                stmt.execute(rusqlite::params![path, *size as i64, mtime])
+                    .doing("cannot record metadata progress")?;
+            }
+        }
+        batch.commit().doing("cannot record metadata progress")
     }
 
     pub fn clear_metadata_progress(&self) -> Result<(), String> {
+        self.0
+            .execute("DELETE FROM metadata_done", [])
+            .doing("cannot clear metadata progress")?;
         self.set("metadata_keys", "[]")
     }
 }
@@ -711,6 +791,7 @@ mod tests {
             layout: "{mtime:%Y}/{name}".into(),
             takes: Takes::Photos,
             metadata: Default::default(),
+            export_format: ExportFormat::Original,
         };
 
         library.write_settings(&first).unwrap();
@@ -722,6 +803,7 @@ mod tests {
                 layout: default_layout(),
                 takes: Takes::Videos,
                 metadata: Default::default(),
+                export_format: ExportFormat::Original,
             })
             .unwrap();
 

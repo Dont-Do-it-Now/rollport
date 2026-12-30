@@ -27,14 +27,19 @@
     <div class="relative grid size-34 place-items-center">
         <!-- Red rings when something is wrong, in the muted reds borders use. -->
         <span
-            class="absolute inset-0 rounded-full border {said.art === 'trouble'
+            class="absolute inset-0 rounded-full border {said.status
+                ? 'animate-breathe'
+                : ''} {said.art === 'trouble'
                 ? 'border-tomato-6'
                 : 'border-fill'}"
         ></span>
         <span
-            class="absolute inset-5 rounded-full border {said.art === 'trouble'
+            class="absolute inset-5 rounded-full border {said.status
+                ? 'animate-breathe'
+                : ''} {said.art === 'trouble'
                 ? 'border-tomato-7'
                 : 'border-line'}"
+            style={said.status ? "animation-delay: 0.45s" : undefined}
         ></span>
 
         {#if said.art === "folder"}

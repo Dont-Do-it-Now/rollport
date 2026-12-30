@@ -99,9 +99,9 @@ body {
         0 6px 14px -4px rgb(0 0 0 / 0.35),
         0 24px 40px -18px rgb(0 0 0 / 0.5);
     transition:
-        transform 150ms ease-out,
-        box-shadow 150ms ease-out,
-        background-color 150ms ease-out;
+        transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+        box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
+        background-color 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* The ring takes the fill, not the text: the text is the opposite colour, and
@@ -116,21 +116,23 @@ body {
 }
 
 .btn-main:hover:not(:disabled) {
-    background-color: color-mix(in srgb, var(--sand-12) 88%, var(--sand-1));
+    background-color: color-mix(in srgb, var(--sand-12) 90%, var(--sand-1));
+    transform: translateY(-0.5px);
 }
 
 .btn-main:active:not(:disabled) {
-    transform: scale(0.97);
+    transform: scale(0.975);
     box-shadow:
         0 1px 2px rgb(0 0 0 / 0.2),
         0 4px 10px -4px rgb(0 0 0 / 0.35);
+    transition-duration: 100ms;
 }
 
 .btn-glass {
     transition:
-        transform 150ms ease-out,
-        background-color 150ms ease-out,
-        border-color 150ms ease-out;
+        transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+        background-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+        border-color 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .btn-glass:hover:not(:disabled) {
@@ -139,8 +141,9 @@ body {
 }
 
 .btn-glass:active:not(:disabled) {
-    transform: scale(0.97);
+    transform: scale(0.975);
     background-color: var(--canvas);
+    transition-duration: 100ms;
 }
 
 @media (prefers-reduced-motion: reduce) {

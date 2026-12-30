@@ -1,10 +1,11 @@
 <script lang="ts">
     import { convertFileSrc } from "@tauri-apps/api/core"
-    import { cubicOut } from "svelte/easing"
+    import { cubicInOut, cubicOut } from "svelte/easing"
     import { Tween, prefersReducedMotion } from "svelte/motion"
     import { fade, fly } from "svelte/transition"
     import LoaderCircle from "@lucide/svelte/icons/loader-circle"
     import ArrowDownToLine from "@lucide/svelte/icons/arrow-down-to-line"
+    import ArrowLeft from "@lucide/svelte/icons/arrow-left"
     import ArrowRight from "@lucide/svelte/icons/arrow-right"
     import Check from "@lucide/svelte/icons/check"
     import ChevronDown from "@lucide/svelte/icons/chevron-down"
@@ -12,12 +13,14 @@
     import FolderOpen from "@lucide/svelte/icons/folder-open"
     import ImageIcon from "@lucide/svelte/icons/image"
     import RotateCw from "@lucide/svelte/icons/rotate-cw"
+    import Upload from "@lucide/svelte/icons/upload"
     import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal"
     import Smartphone from "@lucide/svelte/icons/smartphone"
     import Pause from "@lucide/svelte/icons/pause"
     import Unplug from "@lucide/svelte/icons/unplug"
     import TriangleAlert from "@lucide/svelte/icons/triangle-alert"
     import HardDrive from "@lucide/svelte/icons/hard-drive"
+    import Browser from "$lib/components/Browser.svelte"
     import Button from "$lib/components/Button.svelte"
     import { fitText } from "$lib/fit"
     import Footer from "$lib/components/Footer.svelte"
@@ -26,6 +29,7 @@
     import Options from "$lib/components/Options.svelte"
     import Prompt from "$lib/components/Prompt.svelte"
     import Reason from "$lib/components/Reason.svelte"
+    import SendToPhone from "$lib/components/SendToPhone.svelte"
     import {
         count,
         linux,
@@ -108,6 +112,8 @@
 
     /// Options is open. How the window looks, so it is this screen's to keep.
     let options = $state(false)
+    let browserOpen = $state(false)
+    let mode = $state<"import" | "send">("import")
 
     const EMPTY_COUNTS = {
         standard: 0,
@@ -121,6 +127,8 @@
         screenshots: 0,
         videos: 0,
         slowMotion: 0,
+        favorites: 0,
+        hidden: 0,
     }
     const EMPTY_SUPPORT = {
         database: false,
@@ -130,6 +138,8 @@
         screenshots: false,
         slowMotion: false,
         portraitOriginal: false,
+        favorites: false,
+        hidden: false,
     }
 
     /// The button that opens Options. Closed with Esc or a click outside, the
@@ -174,7 +184,10 @@
 
     function shortcut(event: KeyboardEvent) {
         // An open menu takes Esc first and marks it handled; it closes alone.
-        if (event.key === "Escape" && !event.defaultPrevented) options = false
+        if (event.key === "Escape" && !event.defaultPrevented) {
+            options = false
+            browserOpen = false
+        }
 
         // A pattern being typed has not been given to Rust yet, and ⌘⏎ would
         // start the import with the layout the field is about to replace.
@@ -376,6 +389,20 @@
 
     const still = $derived(prefersReducedMotion.current)
 
+    // Smooth fractional progress for the progress bar so it glides between
+    // 200 ms backend updates instead of stepping 1% at a time.
+    const progressRatio = $derived(
+        flow.run?.run === "copying"
+            ? Math.min(
+                  Math.max(
+                      flow.run.bytes / Math.max(flow.run.totalBytes, 1),
+                      0,
+                  ),
+                  1,
+              )
+            : 0,
+    )
+
     // On the ready screen, the count and the size run to their new values when
     // Options change them. Arriving on the screen shows them at once: a count
     // from the last screen's number would mean nothing.
@@ -443,7 +470,10 @@
                  WebKit redraw it brighter the moment the fade ended. -->
             <div
                 aria-hidden="true"
-                transition:fade={{ duration: still ? 0 : 600 }}
+                transition:fade={{
+                    duration: still ? 0 : 900,
+                    easing: cubicInOut,
+                }}
                 class="pointer-events-none absolute inset-0 opacity-20 dark:opacity-25 plain:hidden"
                 style="will-change: opacity; mask-image: linear-gradient(to bottom, transparent 0%, black 22%, black 42%, transparent 85%)"
             >
@@ -500,7 +530,19 @@
             </span>
         {/if}
 
-        <ArrowRight size={14} class="shrink-0 text-faint" aria-hidden="true" />
+        {#if mode === "send"}
+            <ArrowLeft
+                size={14}
+                class="shrink-0 text-faint"
+                aria-hidden="true"
+            />
+        {:else}
+            <ArrowRight
+                size={14}
+                class="shrink-0 text-faint"
+                aria-hidden="true"
+            />
+        {/if}
 
         <button
             type="button"
@@ -518,6 +560,39 @@
         </button>
     </div>
 
+    <!-- Mode switcher: separate entry points for iPhone -> PC vs PC -> iPhone -->
+    {#if !busy}
+        <div class="relative mt-2.5 flex justify-center">
+            <div class="inline-flex rounded-full glass p-0.5 text-xs">
+                <button
+                    type="button"
+                    onclick={() => (mode = "import")}
+                    class="flex h-7 items-center gap-1.5 rounded-full px-3 font-medium transition-colors duration-200 {mode ===
+                    'import'
+                        ? 'bg-ink text-canvas shadow-sm'
+                        : 'text-muted hover:text-ink'}"
+                >
+                    <ArrowDownToLine size={12} aria-hidden="true" />
+                    Import
+                </button>
+                <button
+                    type="button"
+                    onclick={() => {
+                        options = false
+                        mode = "send"
+                    }}
+                    class="flex h-7 items-center gap-1.5 rounded-full px-3 font-medium transition-colors duration-200 {mode ===
+                    'send'
+                        ? 'bg-ink text-canvas shadow-sm'
+                        : 'text-muted hover:text-ink'}"
+                >
+                    <Upload size={12} aria-hidden="true" />
+                    Send
+                </button>
+            </div>
+        </div>
+    {/if}
+
     <!-- The art starts 72 px from the window's top on every screen, as on
          Setup, so a new screen does not move it; only a screen too tall for
          that takes room from above (28 px here: the pills take 44). 72 px
@@ -529,9 +604,14 @@
         tabindex="-1"
         class="relative flex grow flex-col items-center px-8 text-center outline-none"
     >
-        <div class="min-h-6 shrink-1 grow-0 basis-[28px]"></div>
+        <div class="min-h-4 shrink-1 grow-0 basis-[20px]"></div>
         <div class="flex w-full shrink-0 flex-col items-center">
-            {#if view.screen === "prompt"}
+            {#if mode === "send" && !busy}
+                <SendToPhone
+                    connected={chosen !== null}
+                    phoneName={chosen?.name ?? "iPhone"}
+                />
+            {:else if view.screen === "prompt"}
                 <Prompt said={view.said} />
             {:else}
                 <!-- A few prints, fanned like a hand of cards: this is a photo
@@ -550,10 +630,17 @@
                         {@const url = pictures[card.index]}
                         {@const size = fit(url, card.box)}
                         <div
-                            in:fly={{ y: -28, duration: still ? 0 : 350 }}
-                            out:fade={{ duration: still ? 0 : 250 }}
+                            in:fly={{
+                                y: -22,
+                                duration: still ? 0 : 480,
+                                easing: cubicOut,
+                            }}
+                            out:fade={{
+                                duration: still ? 0 : 320,
+                                easing: cubicOut,
+                            }}
                             class="absolute bottom-3 left-1/2 rounded-lg border border-edge bg-canvas p-[5px]
-                            transition-[width,height,transform] duration-300 ease-out motion-reduce:transition-none
+                            transition-[width,height,transform] duration-450 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none
                             {card.index === 0
                                 ? 'shadow-[0_14px_30px_-6px_rgb(0_0_0/0.28)] dark:shadow-[0_16px_34px_-6px_rgb(0_0_0/0.6)]'
                                 : 'shadow-[0_6px_16px_-4px_rgb(0_0_0/0.2)] dark:shadow-[0_8px_20px_-4px_rgb(0_0_0/0.5)]'}"
@@ -604,7 +691,7 @@
                                             event.currentTarget as HTMLImageElement,
                                         )}
                                     onerror={() => (seen[url] = "broken")}
-                                    class="absolute inset-[5px] h-[calc(100%-10px)] w-[calc(100%-10px)] rounded-sm object-cover transition-opacity duration-200
+                                    class="absolute inset-[5px] h-[calc(100%-10px)] w-[calc(100%-10px)] rounded-sm object-cover transition-opacity duration-350 ease-[cubic-bezier(0.22,1,0.36,1)]
                                     {seen[url] === undefined
                                         ? 'opacity-0'
                                         : 'opacity-100'}"
@@ -666,23 +753,34 @@
                         </p>
                     {/key}
 
-                    <Button
-                        variant="main"
-                        size="large"
-                        onclick={start}
-                        title={`Import (${shownEnter})`}
-                        aria-keyshortcuts={enter}
-                        class="mt-6"
-                    >
-                        <ArrowDownToLine
-                            size={16}
-                            strokeWidth={2}
-                            aria-hidden="true"
-                        />
-                        {view.metadataOnly
-                            ? "Update metadata"
-                            : `Import ${count(view.files)}`}
-                    </Button>
+                    <div class="mt-6 flex items-center gap-2">
+                        <Button
+                            variant="main"
+                            size="large"
+                            onclick={start}
+                            title={`Import (${shownEnter})`}
+                            aria-keyshortcuts={enter}
+                        >
+                            <ArrowDownToLine
+                                size={16}
+                                strokeWidth={2}
+                                aria-hidden="true"
+                            />
+                            {view.metadataOnly
+                                ? "Update metadata"
+                                : `Import ${count(view.files)}`}
+                        </Button>
+                        {#if shown}
+                            <Button
+                                variant="secondary"
+                                onclick={() => (browserOpen = true)}
+                                class="h-11 rounded-2xl px-4"
+                            >
+                                <ImageIcon size={15} aria-hidden="true" />
+                                Browse
+                            </Button>
+                        {/if}
+                    </div>
                 {:else if view.screen === "counting"}
                     <p class="{hero} text-muted">{view.count}</p>
                     <p class="mt-2 text-lg font-medium">
@@ -703,8 +801,8 @@
                         class="mt-4 h-2 w-full overflow-hidden rounded-full bg-ink/12 forced-colors:border forced-colors:border-[CanvasText]"
                     >
                         <div
-                            class="h-full rounded-full bg-ink transition-[width] duration-300 motion-reduce:transition-none forced-colors:bg-[CanvasText]"
-                            style="width: {view.percent}%"
+                            class="h-full origin-left rounded-full bg-ink transition-transform duration-350 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform motion-reduce:transition-none forced-colors:bg-[CanvasText]"
+                            style="transform: scaleX({progressRatio})"
                         ></div>
                     </div>
                     <div
@@ -856,6 +954,10 @@
 <Footer variant="status">
     {#if view.screen === "importing"}
         <span class="grow pl-7 text-center"> Stop keeps what is copied. </span>
+    {:else if mode === "send"}
+        <span class="grow pl-7 text-center">
+            PC → iPhone direct AFC transfer
+        </span>
     {:else if view.screen === "done"}
         <span
             class="flex grow items-center justify-center gap-2 pl-7 text-center"
@@ -885,7 +987,9 @@
             <ChevronDown
                 size={12}
                 aria-hidden="true"
-                class={options ? "rotate-180" : ""}
+                class="transition-transform duration-220 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none {options
+                    ? 'rotate-180'
+                    : ''}"
             />
         </button>
         <span class="grow truncate text-right"
@@ -903,15 +1007,19 @@
         aria-label="Close options"
         tabindex="-1"
         onclick={() => (options = false)}
-        transition:fade={{ duration: still ? 0 : 150 }}
-        class="fixed inset-0 z-40 cursor-default bg-canvas/70"
+        transition:fade={{ duration: still ? 0 : 220, easing: cubicOut }}
+        class="fixed inset-0 z-40 cursor-default bg-canvas/65 backdrop-blur-[2px]"
     ></button>
     <!-- 8 px above the footer (h-12), and 12 px below the window top at most. -->
     <div
         role="dialog"
         id="{id}-options"
         aria-label="Options"
-        transition:fly={{ y: 8, duration: still ? 0 : 150 }}
+        transition:fly={{
+            y: 12,
+            duration: still ? 0 : 260,
+            easing: cubicOut,
+        }}
         class="fixed right-3 bottom-14 left-3 z-50 max-h-[calc(100vh-var(--spacing)*17)] overflow-y-auto rounded-xl border border-line bg-canvas shadow-xl"
     >
         <Options
@@ -921,6 +1029,19 @@
             support={flow.roll?.roll === "done"
                 ? flow.roll.support
                 : EMPTY_SUPPORT}
+            albums={flow.roll?.roll === "done" ? flow.roll.albums : []}
+            selectedAlbum={flow.roll?.roll === "done"
+                ? flow.roll.selectedAlbum
+                : null}
+            allowWifi={flow.allowWifi}
         />
     </div>
+{/if}
+
+{#if browserOpen && shown && flow.roll?.roll === "done"}
+    <Browser
+        udid={shown.udid}
+        albums={flow.roll.albums}
+        onclose={() => (browserOpen = false)}
+    />
 {/if}

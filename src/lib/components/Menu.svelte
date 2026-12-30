@@ -64,13 +64,13 @@
             aria-label={label}
             sideOffset={4}
             collisionPadding={8}
-            class="z-60 max-h-(--bits-select-content-available-height) w-max max-w-(--bits-select-content-available-width) min-w-(--bits-select-anchor-width) overflow-y-auto rounded-lg border border-line bg-canvas p-1 text-sm shadow-lg transition-opacity duration-100 outline-none data-ending-style:opacity-0 data-starting-style:opacity-0 motion-reduce:transition-none"
+            class="z-60 max-h-(--bits-select-content-available-height) w-max max-w-(--bits-select-content-available-width) min-w-(--bits-select-anchor-width) origin-(--bits-select-content-transform-origin) overflow-y-auto rounded-lg border border-line bg-canvas p-1 text-sm shadow-lg transition-[opacity,transform] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] outline-none data-ending-style:scale-[0.97] data-ending-style:opacity-0 data-starting-style:scale-[0.97] data-starting-style:opacity-0 motion-reduce:transition-none"
         >
             {#each items as item (item.value)}
                 <Select.Item
                     value={item.value}
                     label={item.label}
-                    class="flex min-h-8 cursor-default items-start gap-2 rounded-md py-2 pr-4 pl-2 outline-none select-none data-highlighted:bg-element"
+                    class="flex min-h-8 cursor-default items-start gap-2 rounded-md py-2 pr-4 pl-2 transition-colors duration-120 outline-none select-none data-highlighted:bg-element"
                 >
                     {#snippet children({ selected })}
                         <!-- As tall as the label's line, so the tick centres on it. -->

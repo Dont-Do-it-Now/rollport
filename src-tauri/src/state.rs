@@ -144,8 +144,75 @@ pub struct MediaMetadata {
     pub description: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
 #[serde(rename_all = "camelCase")]
+pub enum ExportFormat {
+    #[default]
+    Original,
+    Jpeg,
+    Png,
+}
+
+impl ExportFormat {
+    pub fn stored(&self) -> &'static str {
+        match self {
+            ExportFormat::Original => "original",
+            ExportFormat::Jpeg => "jpeg",
+            ExportFormat::Png => "png",
+        }
+    }
+
+    pub fn extension(&self) -> Option<&'static str> {
+        match self {
+            ExportFormat::Original => None,
+            ExportFormat::Jpeg => Some("jpg"),
+            ExportFormat::Png => Some("png"),
+        }
+    }
+
+    pub fn read(stored: impl AsRef<str>) -> ExportFormat {
+        match stored.as_ref() {
+            "jpeg" => ExportFormat::Jpeg,
+            "png" => ExportFormat::Png,
+            _ => ExportFormat::Original,
+        }
+    }
+}
+
+#[derive(Serialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumInfo {
+    pub id: i64,
+    pub name: String,
+    pub count: usize,
+}
+
+#[derive(Serialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowseItem {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub is_video: bool,
+    pub is_live_video: bool,
+    pub favorite: bool,
+    pub hidden: bool,
+    pub edited: bool,
+}
+
+#[derive(Serialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowsePage {
+    pub items: Vec<BrowseItem>,
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub albums: Vec<AlbumInfo>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(default, rename_all = "camelCase")]
 pub struct MediaSelection {
     pub standard: bool,
     pub live: bool,
@@ -158,6 +225,9 @@ pub struct MediaSelection {
     pub screenshots: bool,
     pub videos: bool,
     pub slow_motion: bool,
+    pub favorites_only: bool,
+    pub include_hidden: bool,
+    pub include_edited: bool,
 }
 
 impl Default for MediaSelection {
@@ -174,6 +244,9 @@ impl Default for MediaSelection {
             screenshots: true,
             videos: true,
             slow_motion: true,
+            favorites_only: false,
+            include_hidden: true,
+            include_edited: true,
         }
     }
 }
@@ -188,6 +261,8 @@ pub struct MediaSupport {
     pub screenshots: bool,
     pub slow_motion: bool,
     pub portrait_original: bool,
+    pub favorites: bool,
+    pub hidden: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -203,6 +278,9 @@ pub struct MediaClassification {
     pub burst: Option<bool>,
     pub screenshot: bool,
     pub slow_motion: bool,
+    pub favorite: bool,
+    pub hidden: bool,
+    pub edited: bool,
     pub trashed: bool,
 }
 
@@ -220,12 +298,21 @@ pub struct MediaCounts {
     pub screenshots: usize,
     pub videos: usize,
     pub slow_motion: usize,
+    pub favorites: usize,
+    pub hidden: usize,
 }
 
 impl MediaCounts {
     pub fn add(&mut self, file: &Media) {
         if file.classification.trashed {
             return;
+        }
+
+        if file.classification.favorite {
+            self.favorites += 1;
+        }
+        if file.classification.hidden {
+            self.hidden += 1;
         }
 
         if file.is_standard() {
@@ -303,6 +390,15 @@ impl Media {
         if self.classification.trashed {
             return false;
         }
+        if selection.favorites_only && !self.classification.favorite {
+            return false;
+        }
+        if !selection.include_hidden && self.classification.hidden {
+            return false;
+        }
+        if !selection.include_edited && self.classification.edited {
+            return false;
+        }
         if self.is_live_video() {
             return selection.live_videos;
         }
@@ -376,7 +472,11 @@ pub enum Roll {
         failed: Option<String>,
     },
     /// Everything worth importing. The window is sent the tally, not the list.
-    Done { media: Vec<Media> },
+    Done {
+        media: Vec<Media>,
+        albums: Vec<AlbumInfo>,
+        album_paths: HashMap<i64, HashSet<String>>,
+    },
 }
 
 /// What a copy needs, taken under the lock when it starts.
@@ -386,6 +486,7 @@ pub struct Import {
     pub settings: Settings,
     pub media: Vec<Media>,
     pub metadata: Vec<Media>,
+    pub album_names: HashMap<String, String>,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -447,6 +548,15 @@ fn stamp(mtime: chrono::NaiveDateTime, format: &str) -> String {
 }
 
 pub fn render(layout: &str, name: &str, mtime: chrono::NaiveDateTime) -> String {
+    render_with_album(layout, name, mtime, None)
+}
+
+pub fn render_with_album(
+    layout: &str,
+    name: &str,
+    mtime: chrono::NaiveDateTime,
+    album: Option<&str>,
+) -> String {
     let mut out = String::new();
     let mut rest = layout;
 
@@ -460,6 +570,9 @@ pub fn render(layout: &str, name: &str, mtime: chrono::NaiveDateTime) -> String 
         match rest[open + 1..open + close].split_once(':') {
             Some(("mtime", format)) => out.push_str(&stamp(mtime, format)),
             None if &rest[open + 1..open + close] == "name" => out.push_str(name),
+            None if &rest[open + 1..open + close] == "album" => {
+                out.push_str(&sanitize_folder_name(album.unwrap_or("Camera Roll")))
+            }
             _ => {}
         }
 
@@ -468,6 +581,26 @@ pub fn render(layout: &str, name: &str, mtime: chrono::NaiveDateTime) -> String 
 
     out.push_str(rest);
     out
+}
+
+pub fn sanitize_folder_name(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c < ' ' || r#"<>:"/\|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_end_matches([' ', '.']).to_string();
+    if cleaned.is_empty() {
+        "Camera Roll".to_string()
+    } else {
+        cleaned
+    }
 }
 
 /// How far back this run reaches. `Last` keeps counting from today, so "the
@@ -663,8 +796,8 @@ pub fn check_layout(layout: &str) -> Result<(), &'static str> {
             break;
         };
         let token = &rest[open + 1..open + close];
-        if token != "name" && !token.starts_with("mtime:") {
-            return Err("Only {name} and {mtime:…} work between braces.");
+        if token != "name" && token != "album" && !token.starts_with("mtime:") {
+            return Err("Only {name}, {album} and {mtime:…} work between braces.");
         }
         rest = &rest[open + close + 1..];
     }
@@ -693,7 +826,7 @@ fn specimen() -> chrono::NaiveDateTime {
 
 /// The same layout, shown against a file that does not exist.
 pub fn example(layout: &str) -> String {
-    render(layout, "IMG_0001.HEIC", specimen())
+    render_with_album(layout, "IMG_0001.HEIC", specimen(), Some("Vacation"))
 }
 
 /// Enough to answer "how long is this going to take".
@@ -798,6 +931,7 @@ pub struct Settings {
     pub layout: String,
     pub takes: Takes,
     pub metadata: MetadataSettings,
+    pub export_format: ExportFormat,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
@@ -823,6 +957,7 @@ impl Default for Settings {
             layout: default_layout(),
             takes: Takes::Selection(MediaSelection::default()),
             metadata: MetadataSettings::default(),
+            export_format: ExportFormat::Original,
         }
     }
 }
@@ -895,6 +1030,7 @@ pub enum FolderView {
         naming: String,
         takes: Takes,
         metadata: MetadataSettings,
+        export_format: ExportFormat,
     },
 }
 
@@ -925,6 +1061,8 @@ pub enum RollView {
         kinds: MediaCounts,
         new_kinds: MediaCounts,
         support: MediaSupport,
+        albums: Vec<AlbumInfo>,
+        selected_album: Option<i64>,
     },
 }
 
@@ -961,6 +1099,7 @@ pub struct Flow {
     pub run: Option<Run>,
     /// The one argument to this run, never written down.
     pub range: Range,
+    pub allow_wifi: bool,
 }
 
 pub struct State {
@@ -971,6 +1110,8 @@ pub struct State {
     pub run: Option<Run>,
     pub folder: Folder,
     pub range: Range,
+    pub album_filter: Option<i64>,
+    pub allow_wifi: bool,
     /// The folder each phone imports into, by `phone_key`. Taking a phone
     /// opens its folder; one never seen is offered the folder in use.
     pub folders: HashMap<String, PathBuf>,
@@ -978,6 +1119,11 @@ pub struct State {
     /// should not need a person to press Continue; one put back much later
     /// was taken out on purpose.
     pub unplugged_at: Option<std::time::Instant>,
+    /// How far the last copy had got, as shown: (files, bytes). A copy that
+    /// continues one that did not finish counts on from there, not from 0%.
+    pub reached: Option<(usize, u64)>,
+    /// What the running copy counts on from.
+    pub carried: (usize, u64),
 }
 
 /// How long after an unplug the same phone coming back continues on its own.
@@ -992,8 +1138,12 @@ impl State {
             run: None,
             folder: Folder::Unset { suggested: None },
             range: Range::Everything,
+            album_filter: None,
+            allow_wifi: false,
             folders: HashMap::new(),
             unplugged_at: None,
+            reached: None,
+            carried: (0, 0),
         }
     }
 
@@ -1106,6 +1256,29 @@ impl State {
         facts.settings.metadata = metadata;
         facts.metadata_keys.clear();
         Some(path.clone())
+    }
+
+    pub fn set_export_format(&mut self, format: ExportFormat) -> Option<PathBuf> {
+        if !self.act() {
+            return None;
+        }
+
+        let Folder::Known { path, facts } = &mut self.folder else {
+            return None;
+        };
+
+        facts.settings.export_format = format;
+        Some(path.clone())
+    }
+
+    pub fn set_album_filter(&mut self, album_id: Option<i64>) {
+        if self.act() {
+            self.album_filter = album_id;
+        }
+    }
+
+    pub fn set_allow_wifi(&mut self, allow: bool) {
+        self.allow_wifi = allow;
     }
 
     /// What usbmuxd said. A phone that has left takes its camera roll with it,
@@ -1277,14 +1450,29 @@ impl State {
     }
 
     /// A walk ended. Answers whether to try again.
+    #[cfg(test)]
     pub fn roll_read(&mut self, ticket: u64, result: Result<Vec<Media>, String>) -> bool {
+        self.roll_read_with_albums(ticket, result, Vec::new(), HashMap::new())
+    }
+
+    pub fn roll_read_with_albums(
+        &mut self,
+        ticket: u64,
+        result: Result<Vec<Media>, String>,
+        albums: Vec<AlbumInfo>,
+        album_paths: HashMap<i64, HashSet<String>>,
+    ) -> bool {
         let Some(roll) = self.reading(ticket) else {
             return false;
         };
 
         match result {
             Ok(media) => {
-                *roll = Roll::Done { media };
+                *roll = Roll::Done {
+                    media,
+                    albums,
+                    album_paths,
+                };
 
                 // The window is about the next run now, unless the report is
                 // of this phone and left some: then its Continue is that run.
@@ -1408,13 +1596,36 @@ impl State {
     /// Start a copy of what is new. Answers what the copy needs: the phone,
     /// the folder with its settings, and the list the button promised.
     pub fn start_import(&mut self) -> Option<Import> {
+        self.start_import_filtered(None)
+    }
+
+    pub fn start_selected_import(&mut self, paths: Vec<String>) -> Option<Import> {
+        let selected: HashSet<String> = paths.into_iter().collect();
+        if selected.is_empty() {
+            return None;
+        }
+        self.start_import_filtered(Some(selected))
+    }
+
+    fn start_import_filtered(&mut self, only_paths: Option<HashSet<String>>) -> Option<Import> {
+        // Continue goes on from where the unfinished copy of this phone was.
+        let carried = if only_paths.is_none() && self.resumable() {
+            self.reached.unwrap_or_default()
+        } else {
+            (0, 0)
+        };
+
         if !self.act() {
             return None;
         }
 
         let (
             Some(Device::Ready { udid, .. }),
-            Some(Roll::Done { media, .. }),
+            Some(Roll::Done {
+                media,
+                albums,
+                album_paths,
+            }),
             Folder::Known { path, facts },
         ) = (
             self.phone
@@ -1427,15 +1638,38 @@ impl State {
             return None;
         };
 
+        let mut album_names: HashMap<String, String> = HashMap::new();
+        for album in albums {
+            if let Some(paths) = album_paths.get(&album.id) {
+                for p in paths {
+                    album_names
+                        .entry(p.clone())
+                        .or_insert_with(|| album.name.clone());
+                }
+            }
+        }
+
         let all_media = media;
-        let media: Vec<Media> = new(all_media, facts.settings.takes, self.range, &facts.keys)
-            .cloned()
-            .collect();
-        let metadata = if fills_metadata(facts.settings.metadata) {
+        let album_set = self.album_filter.and_then(|id| album_paths.get(&id));
+        let media: Vec<Media> = if let Some(only) = &only_paths {
+            all_media
+                .iter()
+                .filter(|file| only.contains(&file.path) && !file.classification.trashed)
+                .cloned()
+                .collect()
+        } else {
+            new(all_media, facts.settings.takes, self.range, &facts.keys)
+                .filter(|file| album_set.is_none_or(|set| set.contains(&file.path.to_lowercase())))
+                .cloned()
+                .collect()
+        };
+        let metadata = if only_paths.is_none() && fills_metadata(facts.settings.metadata) {
             let none = HashSet::new();
             new(all_media, facts.settings.takes, self.range, &none)
                 .filter(|file| {
-                    facts.keys.contains(&key(file)) && !facts.metadata_keys.contains(&key(file))
+                    album_set.is_none_or(|set| set.contains(&file.path.to_lowercase()))
+                        && facts.keys.contains(&key(file))
+                        && !facts.metadata_keys.contains(&key(file))
                 })
                 .cloned()
                 .collect()
@@ -1454,23 +1688,27 @@ impl State {
             cancel: Arc::new(AtomicBool::new(false)),
             media,
             metadata,
+            album_names,
         };
 
         // The phone imports into this folder from now on.
         self.folders
             .insert(phone_key(&import.udid), import.path.clone());
 
+        let (carried_files, carried_bytes) = carried;
+        self.carried = carried;
         self.run = Some(Run::Copying {
             progress: Progress {
-                done: 0,
-                total: import.media.len() + import.metadata.len(),
-                bytes: 0,
+                done: carried_files,
+                total: import.media.len() + import.metadata.len() + carried_files,
+                bytes: carried_bytes,
                 total_bytes: import
                     .media
                     .iter()
                     .chain(&import.metadata)
                     .map(|file| file.size)
-                    .sum(),
+                    .sum::<u64>()
+                    + carried_bytes,
                 eta: None,
                 latest: None,
             },
@@ -1482,8 +1720,13 @@ impl State {
 
     /// How far the running copy has got.
     pub fn progress(&mut self, now: Progress) {
+        let (carried_files, carried_bytes) = self.carried;
         if let Some(Run::Copying { progress, .. }) = &mut self.run {
-            *progress = now
+            *progress = now;
+            progress.done += carried_files;
+            progress.total += carried_files;
+            progress.bytes += carried_bytes;
+            progress.total_bytes += carried_bytes;
         }
     }
 
@@ -1496,6 +1739,12 @@ impl State {
         path: &Path,
         read: Result<FolderFacts, String>,
     ) -> Next {
+        self.reached = match &self.run {
+            Some(Run::Copying { progress, .. }) => Some((progress.done, progress.bytes)),
+            _ => None,
+        };
+        self.carried = (0, 0);
+
         // Only a phone that left clears `phone` during a copy. The files it
         // was on failed because it left; Continue fetches them once it is back.
         let unplugged = self.phone.is_none()
@@ -1572,6 +1821,68 @@ impl State {
         matches!(self.run, Some(Run::Copying { .. }))
     }
 
+    pub fn browse(
+        &self,
+        album_id: Option<i64>,
+        favorites_only: bool,
+        offset: usize,
+        limit: usize,
+    ) -> BrowsePage {
+        let Some(Roll::Done {
+            media,
+            albums,
+            album_paths,
+        }) = self.phone.as_ref().and_then(|phone| phone.roll.as_ref())
+        else {
+            return BrowsePage {
+                items: Vec::new(),
+                total: 0,
+                offset,
+                limit,
+                albums: Vec::new(),
+            };
+        };
+
+        let album_set = album_id.and_then(|id| album_paths.get(&id));
+        let mut filtered: Vec<&Media> = media
+            .iter()
+            .filter(|file| {
+                !file.classification.trashed
+                    && !file.is_live_video()
+                    && (!favorites_only || file.classification.favorite)
+                    && album_set.is_none_or(|set| set.contains(&file.path.to_lowercase()))
+            })
+            .collect();
+        filtered.sort_by_key(|file| std::cmp::Reverse(file.taken()));
+
+        let total = filtered.len();
+        let limit = limit.clamp(1, 200);
+        let items = filtered
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|file| BrowseItem {
+                path: file.path.clone(),
+                name: crate::phone::name_of(&file.path).to_string(),
+                size: file.size,
+                mtime: file.taken().and_utc().timestamp(),
+                is_video: file.is_video(),
+                is_live_video: file.is_live_video(),
+                favorite: file.classification.favorite,
+                hidden: file.classification.hidden,
+                edited: file.classification.edited,
+            })
+            .collect();
+
+        BrowsePage {
+            items,
+            total,
+            offset,
+            limit,
+            albums: albums.clone(),
+        }
+    }
+
     pub fn view(&self) -> Flow {
         let source = match &self.devices {
             Devices::Unavailable { reason } => Source::Unavailable {
@@ -1606,9 +1917,18 @@ impl State {
                     latest: announced.last().cloned(),
                     failed: failed.clone(),
                 },
-                Roll::Done { media, .. } => {
-                    let all = Batch::of(new(media, takes, self.range, &HashSet::new()));
-                    let fresh = Batch::of(new(media, takes, self.range, keys));
+                Roll::Done {
+                    media,
+                    albums,
+                    album_paths,
+                } => {
+                    let album_set = self.album_filter.and_then(|id| album_paths.get(&id));
+                    let all = Batch::of(new(media, takes, self.range, &HashSet::new()).filter(
+                        |file| album_set.is_none_or(|set| set.contains(&file.path.to_lowercase())),
+                    ));
+                    let fresh = Batch::of(new(media, takes, self.range, keys).filter(|file| {
+                        album_set.is_none_or(|set| set.contains(&file.path.to_lowercase()))
+                    }));
                     let metadata = self
                         .folder
                         .facts()
@@ -1616,7 +1936,9 @@ impl State {
                         .map(|_| {
                             let none = HashSet::new();
                             Batch::of(new(media, takes, self.range, &none).filter(|file| {
-                                keys.contains(&key(file)) && !metadata_keys.contains(&key(file))
+                                album_set.is_none_or(|set| set.contains(&file.path.to_lowercase()))
+                                    && keys.contains(&key(file))
+                                    && !metadata_keys.contains(&key(file))
                             }))
                         })
                         .unwrap_or_default();
@@ -1634,6 +1956,8 @@ impl State {
                         kinds,
                         new_kinds,
                         support,
+                        albums: albums.clone(),
+                        selected_album: self.album_filter,
                     }
                 }
             });
@@ -1659,11 +1983,13 @@ impl State {
                     naming: example(&facts.settings.layout),
                     takes: facts.settings.takes,
                     metadata: facts.settings.metadata,
+                    export_format: facts.settings.export_format,
                 },
             },
             roll,
             run: self.run.clone(),
             range: self.range,
+            allow_wifi: self.allow_wifi,
         }
     }
 }

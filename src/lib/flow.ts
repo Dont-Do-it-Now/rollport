@@ -23,6 +23,34 @@ export type Source =
     /// that is not among them.
     | { source: "listed"; devices: Device[]; chosen: Device | null }
 
+export type AlbumInfo = {
+    id: number
+    name: string
+    count: number
+}
+
+export type BrowseItem = {
+    path: string
+    name: string
+    size: number
+    mtime: number
+    isVideo: boolean
+    isLiveVideo: boolean
+    favorite: boolean
+    hidden: boolean
+    edited: boolean
+}
+
+export type BrowsePage = {
+    items: BrowseItem[]
+    total: number
+    offset: number
+    limit: number
+    albums: AlbumInfo[]
+}
+
+export type ExportFormat = "original" | "jpeg" | "png"
+
 /// The chosen phone's camera roll: being read, or read.
 export type Roll =
     | {
@@ -46,6 +74,8 @@ export type Roll =
           kinds: MediaCounts
           newKinds: MediaCounts
           support: MediaSupport
+          albums: AlbumInfo[]
+          selectedAlbum: number | null
       }
 
 /// What could not be copied. One bad file does not end a run.
@@ -111,6 +141,7 @@ export type Folder =
           /// Live Photo videos" cannot mean anything.
           takes: Takes
           metadata: MetadataSettings
+          exportFormat: ExportFormat
       }
 
 /// Files to import, and what they are. A Live Photo's clip is neither a photo
@@ -145,6 +176,9 @@ export type MediaSelection = {
     screenshots: boolean
     videos: boolean
     slowMotion: boolean
+    favoritesOnly: boolean
+    includeHidden: boolean
+    includeEdited: boolean
 }
 
 export type MediaCounts = {
@@ -159,6 +193,8 @@ export type MediaCounts = {
     screenshots: number
     videos: number
     slowMotion: number
+    favorites: number
+    hidden: number
 }
 
 export type MediaSupport = {
@@ -169,6 +205,8 @@ export type MediaSupport = {
     screenshots: boolean
     slowMotion: boolean
     portraitOriginal: boolean
+    favorites: boolean
+    hidden: boolean
 }
 
 export type MetadataMode = "preserve" | "fillMissing"
@@ -191,6 +229,7 @@ export type Flow = {
     roll: Roll | null
     run: Run | null
     range: Range
+    allowWifi: boolean
 }
 
 /// Nothing plugged in and nothing chosen: what the window shows before Rust
@@ -201,6 +240,7 @@ export const QUIET: Flow = {
     roll: null,
     run: null,
     range: { range: "everything" },
+    allowWifi: false,
 }
 
 /// One thing the window is waiting for, said once: a drawing of what it is
@@ -291,7 +331,13 @@ export const TAKES: Record<LegacyTakes, string> = {
 }
 
 export function selectionOf(takes: Takes): MediaSelection {
-    if (typeof takes !== "string") return takes.selection
+    if (typeof takes !== "string")
+        return {
+            favoritesOnly: false,
+            includeHidden: true,
+            includeEdited: true,
+            ...takes.selection,
+        }
 
     const all: MediaSelection = {
         standard: true,
@@ -305,6 +351,9 @@ export function selectionOf(takes: Takes): MediaSelection {
         screenshots: true,
         videos: true,
         slowMotion: true,
+        favoritesOnly: false,
+        includeHidden: true,
+        includeEdited: true,
     }
     if (takes === "noLiveVideos") all.liveVideos = false
     if (takes === "photos") {
@@ -367,6 +416,11 @@ export const LAYOUTS = [
         layout: "{mtime:%Y}/{name}",
         name: "Year folder",
         example: "2026/IMG_0001.HEIC",
+    },
+    {
+        layout: "{album}/{name}",
+        name: "Album folders",
+        example: "Vacation/IMG_0001.HEIC",
     },
     {
         layout: "{name}",
@@ -704,6 +758,21 @@ function folderStep(
 ): Extract<Screen, { screen: "setup" }> {
     const broken = folder.folder === "broken"
 
+    // The folder from last time, still being read: on a network drive that
+    // takes seconds, and "Choose where photos go" looks like a fresh start.
+    if (folder.folder === "opening")
+        return {
+            screen: "setup",
+            said: {
+                art: "folder",
+                title: "Opening the folder",
+                detail: "Reading what it already has. On a network drive this takes a few seconds.",
+                status: null,
+                reason: "",
+            },
+            offer: null,
+        }
+
     return {
         screen: "setup",
         said: {
@@ -712,17 +781,13 @@ function folderStep(
             detail: broken
                 ? `Choose another folder, or check that ${places(folder.path)[0]} is there and you can write to it.`
                 : "Each import adds the new photos and videos here.",
-            status: folder.folder === "opening" ? "Opening the folder" : null,
+            status: null,
             reason: broken ? folder.reason : "",
         },
         // A folder that would not open gets the dialog, not the same offer.
-        offer:
-            folder.folder === "opening"
-                ? null
-                : {
-                      suggested:
-                          folder.folder === "unset" ? folder.suggested : null,
-                  },
+        offer: {
+            suggested: folder.folder === "unset" ? folder.suggested : null,
+        },
     }
 }
 

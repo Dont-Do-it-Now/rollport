@@ -1,0 +1,279 @@
+<script lang="ts">
+    import { convertFileSrc, invoke } from "@tauri-apps/api/core"
+    import { cubicOut } from "svelte/easing"
+    import { prefersReducedMotion } from "svelte/motion"
+    import { fade, fly } from "svelte/transition"
+    import ArrowDownToLine from "@lucide/svelte/icons/arrow-down-to-line"
+    import Check from "@lucide/svelte/icons/check"
+    import Heart from "@lucide/svelte/icons/heart"
+    import LoaderCircle from "@lucide/svelte/icons/loader-circle"
+    import Video from "@lucide/svelte/icons/video"
+    import X from "@lucide/svelte/icons/x"
+    import Button from "$lib/components/Button.svelte"
+    import {
+        count,
+        size,
+        tell,
+        type AlbumInfo,
+        type BrowseItem,
+        type BrowsePage,
+    } from "$lib/flow"
+
+    let {
+        udid,
+        albums = [],
+        onclose,
+    }: {
+        udid: string
+        albums: AlbumInfo[]
+        onclose: () => void
+    } = $props()
+
+    const PAGE_SIZE = 60
+    const still = $derived(prefersReducedMotion.current)
+
+    let activeAlbum = $state<number | null>(null)
+    let favoritesOnly = $state(false)
+    let items = $state<BrowseItem[]>([])
+    let total = $state(0)
+    let loading = $state(false)
+    let selected = $state<Record<string, boolean>>({})
+
+    const selectedPaths = $derived(
+        Object.keys(selected).filter((path) => selected[path]),
+    )
+    const thumb = (path: string) => convertFileSrc(`${udid}${path}`, "thumb")
+
+    async function load(reset: boolean) {
+        loading = true
+        try {
+            const offset = reset ? 0 : items.length
+            const page = await invoke<BrowsePage>("browse_media", {
+                albumId: activeAlbum,
+                favoritesOnly,
+                offset,
+                limit: PAGE_SIZE,
+            })
+            total = page.total
+            items = reset ? page.items : [...items, ...page.items]
+        } catch (err) {
+            console.error("browse_media", err)
+        } finally {
+            loading = false
+        }
+    }
+
+    $effect(() => {
+        void activeAlbum
+        void favoritesOnly
+        void load(true)
+    })
+
+    function toggle(path: string) {
+        selected = { ...selected, [path]: !selected[path] }
+    }
+
+    function selectLoaded() {
+        const next: Record<string, boolean> = { ...selected }
+        for (const item of items) next[item.path] = true
+        selected = next
+    }
+
+    function clearSelection() {
+        selected = {}
+    }
+
+    function importSelected() {
+        if (selectedPaths.length === 0) return
+        tell("start_selected_import", { paths: selectedPaths })
+        onclose()
+    }
+</script>
+
+<button
+    type="button"
+    aria-label="Close browser"
+    tabindex="-1"
+    onclick={onclose}
+    transition:fade={{ duration: still ? 0 : 200, easing: cubicOut }}
+    class="fixed inset-0 z-40 cursor-default bg-canvas/70 backdrop-blur-[2px]"
+></button>
+
+<div
+    role="dialog"
+    aria-label="Browse iPhone library"
+    transition:fly={{ y: 12, duration: still ? 0 : 240, easing: cubicOut }}
+    class="fixed inset-3 z-50 flex flex-col overflow-hidden rounded-2xl border border-line bg-canvas shadow-2xl"
+>
+    <div class="flex items-center gap-2 border-b border-line px-4 py-3">
+        <p class="text-sm font-semibold">Browse library</p>
+        <span class="text-xs text-muted tabular-nums">
+            {count(total)} items
+        </span>
+        <div class="ml-auto flex items-center gap-1.5">
+            <button
+                type="button"
+                onclick={() => (favoritesOnly = !favoritesOnly)}
+                class="flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors {favoritesOnly
+                    ? 'border-ink bg-ink text-canvas'
+                    : 'border-line text-muted hover:bg-element'}"
+            >
+                <Heart size={12} aria-hidden="true" />
+                Favorites
+            </button>
+            <button
+                type="button"
+                onclick={onclose}
+                aria-label="Close"
+                class="grid size-7 place-items-center rounded-full text-muted transition-colors hover:bg-element hover:text-ink"
+            >
+                <X size={15} aria-hidden="true" />
+            </button>
+        </div>
+    </div>
+
+    {#if albums.length > 0}
+        <div
+            class="flex gap-1.5 overflow-x-auto border-b border-line px-4 py-2"
+        >
+            <button
+                type="button"
+                onclick={() => (activeAlbum = null)}
+                class="shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors {activeAlbum ===
+                null
+                    ? 'bg-ink text-canvas'
+                    : 'bg-subtle text-muted hover:bg-element'}"
+            >
+                All
+            </button>
+            {#each albums as album (album.id)}
+                <button
+                    type="button"
+                    onclick={() => (activeAlbum = album.id)}
+                    class="shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors {activeAlbum ===
+                    album.id
+                        ? 'bg-ink text-canvas'
+                        : 'bg-subtle text-muted hover:bg-element'}"
+                >
+                    {album.name} ({album.count})
+                </button>
+            {/each}
+        </div>
+    {/if}
+
+    <div class="min-h-0 flex-1 overflow-y-auto p-3">
+        {#if items.length === 0 && loading}
+            <div class="grid h-full place-items-center text-muted">
+                <LoaderCircle
+                    size={22}
+                    class="animate-spin motion-reduce:animate-none"
+                    aria-hidden="true"
+                />
+            </div>
+        {:else if items.length === 0}
+            <div class="grid h-full place-items-center text-xs text-muted">
+                No matching media found.
+            </div>
+        {:else}
+            <div class="grid grid-cols-4 gap-2 sm:grid-cols-5">
+                {#each items as item (item.path)}
+                    {@const checked = selected[item.path] === true}
+                    <button
+                        type="button"
+                        onclick={() => toggle(item.path)}
+                        title={`${item.name} · ${size(item.size)}`}
+                        class="group relative aspect-square overflow-hidden rounded-lg border bg-subtle transition-all {checked
+                            ? 'border-ink ring-2 ring-ink/30'
+                            : 'border-line hover:border-edge'}"
+                    >
+                        <img
+                            src={thumb(item.path)}
+                            alt={item.name}
+                            loading="lazy"
+                            class="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                        />
+                        <span
+                            class="absolute top-1.5 right-1.5 grid size-5 place-items-center rounded-full border transition-colors {checked
+                                ? 'border-ink bg-ink text-canvas'
+                                : 'border-white/70 bg-black/35 text-transparent'}"
+                        >
+                            <Check
+                                size={11}
+                                strokeWidth={3}
+                                aria-hidden="true"
+                            />
+                        </span>
+                        <div
+                            class="pointer-events-none absolute right-1.5 bottom-1.5 left-1.5 flex items-center gap-1"
+                        >
+                            {#if item.favorite}
+                                <span
+                                    class="grid size-4 place-items-center rounded-full bg-black/55 text-white"
+                                >
+                                    <Heart
+                                        size={9}
+                                        fill="currentColor"
+                                        aria-hidden="true"
+                                    />
+                                </span>
+                            {/if}
+                            {#if item.isVideo}
+                                <span
+                                    class="grid size-4 place-items-center rounded-full bg-black/55 text-white"
+                                >
+                                    <Video size={9} aria-hidden="true" />
+                                </span>
+                            {/if}
+                        </div>
+                    </button>
+                {/each}
+            </div>
+
+            {#if items.length < total}
+                <div class="mt-3 flex justify-center">
+                    <Button
+                        variant="secondary"
+                        disabled={loading}
+                        onclick={() => load(false)}
+                    >
+                        {loading
+                            ? "Loading…"
+                            : `Load more (${count(total - items.length)})`}
+                    </Button>
+                </div>
+            {/if}
+        {/if}
+    </div>
+
+    <div class="flex items-center gap-2 border-t border-line px-4 py-3">
+        <button
+            type="button"
+            onclick={selectLoaded}
+            class="text-xs font-medium text-muted hover:text-ink"
+        >
+            Select loaded
+        </button>
+        {#if selectedPaths.length > 0}
+            <button
+                type="button"
+                onclick={clearSelection}
+                class="text-xs font-medium text-muted hover:text-ink"
+            >
+                Clear
+            </button>
+        {/if}
+        <div class="ml-auto flex items-center gap-2">
+            <span class="text-xs text-muted tabular-nums">
+                {count(selectedPaths.length)} selected
+            </span>
+            <Button
+                variant="main"
+                disabled={selectedPaths.length === 0}
+                onclick={importSelected}
+            >
+                <ArrowDownToLine size={14} aria-hidden="true" />
+                Import selected
+            </Button>
+        </div>
+    </div>
+</div>

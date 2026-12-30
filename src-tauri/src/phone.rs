@@ -1,13 +1,13 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     future::Future,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -31,12 +31,12 @@ use tokio_stream::StreamExt;
 
 use crate::{
     Context, follow,
-    library::{Library, key, room},
+    library::{Library, key, on_network, room},
     said,
     state::{
-        Batch, Device, Devices, End, Media, MediaClassification, MediaMetadata, MediaSupport,
-        MetadataMode, MetadataSettings, Need, Progress, Report, Settings, Trouble, check_name,
-        local, render,
+        AlbumInfo, Batch, Device, Devices, End, ExportFormat, Media, MediaClassification,
+        MediaMetadata, MediaSupport, MetadataMode, MetadataSettings, Need, Progress, Report,
+        Settings, Trouble, check_name, local, render_with_album,
     },
     with,
 };
@@ -53,8 +53,23 @@ pub const MEDIA: [&str; 21] = [
 /// How long one exchange with the phone may take before we call it dead, and
 /// how long a person gets to answer the trust prompt. Both are the CLI's
 /// numbers, which were earned against real hardware.
+const MUX_PATIENCE: Duration = Duration::from_secs(8);
+const HANDSHAKE_PATIENCE: Duration = Duration::from_secs(10);
+const CONNECT_PATIENCE: Duration = Duration::from_secs(15);
 const PATIENCE: Duration = Duration::from_secs(60);
+const CLOSE_PATIENCE: Duration = Duration::from_secs(5);
 const TRUST: Duration = Duration::from_secs(30);
+
+async fn within_timeout<T, E: std::fmt::Display>(
+    timeout: Duration,
+    what: &str,
+    call: impl Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(timeout, call).await {
+        Ok(answered) => answered.doing(what),
+        Err(_) => Err(format!("{what}: the iPhone stopped responding")),
+    }
+}
 
 /// The phone answers, or it does not answer at all. Without a deadline a
 /// wedged AFC read hangs the scan or the copy for ever, and the only cure is
@@ -63,56 +78,400 @@ async fn within<T, E: std::fmt::Display>(
     what: &str,
     call: impl Future<Output = Result<T, E>>,
 ) -> Result<T, String> {
-    match tokio::time::timeout(PATIENCE, call).await {
-        Ok(answered) => answered.doing(what),
-        Err(_) => Err(format!("{what}: the iPhone stopped responding")),
+    within_timeout(PATIENCE, what, call).await
+}
+
+static ALLOW_WIFI: AtomicBool = AtomicBool::new(false);
+static WIFI_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_allow_wifi(allow: bool) {
+    let prev = ALLOW_WIFI.swap(allow, Ordering::Relaxed);
+    if prev != allow {
+        WIFI_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+fn wifi_allowed() -> bool {
+    ALLOW_WIFI.load(Ordering::Relaxed)
+}
+
+pub struct WalkResult {
+    pub media: Vec<Media>,
+    pub albums: Vec<AlbumInfo>,
+    pub album_paths: HashMap<i64, HashSet<String>>,
 }
 
 /// An AFC connection to one phone's filesystem, over usbmuxd.
 pub async fn files_of(udid: &str) -> Result<AfcClient, String> {
     let addr = UsbmuxdAddr::from_env_var().doing("bad usbmuxd address")?;
 
-    let mut muxer = within("usbmuxd is unreachable", addr.connect(0)).await?;
+    let mut muxer =
+        within_timeout(CONNECT_PATIENCE, "usbmuxd is unreachable", addr.connect(0)).await?;
 
-    // A phone that is also paired over Wi-Fi is attached twice under one udid,
-    // and `get_device` answers with whichever of the two usbmuxd lists first.
-    // The roster only ever offers the cable, so this has to ask for the cable:
-    // a camera roll fetched over Wi-Fi is the same work at a fraction of the
-    // speed, on a link that drops when the phone sleeps.
-    let listed = within("the iPhone is no longer connected", muxer.get_devices()).await?;
+    // Prefer USB cable whenever present; only allow Wi-Fi when explicitly enabled.
+    let listed = within_timeout(
+        CONNECT_PATIENCE,
+        "the iPhone is no longer connected",
+        muxer.get_devices(),
+    )
+    .await?;
 
+    let allow_wifi = wifi_allowed();
     let device = listed
-        .into_iter()
+        .iter()
         .find(|device| device.udid == udid && device.connection_type == Connection::Usb)
+        .or_else(|| allow_wifi.then(|| listed.iter().find(|device| device.udid == udid))?)
+        .cloned()
         .ok_or_else(|| "the iPhone is no longer connected".to_string())?;
 
     let provider = device.to_provider(addr, "rollport");
 
-    within("AFC refused the connection", AfcClient::connect(&provider)).await
+    within_timeout(
+        CONNECT_PATIENCE,
+        "AFC refused the connection",
+        AfcClient::connect(&provider),
+    )
+    .await
+}
+
+const THUMB_CACHE_MAX: usize = 64;
+
+#[derive(Default)]
+struct ThumbCache {
+    order: VecDeque<String>,
+    items: HashMap<String, Vec<u8>>,
+}
+
+impl ThumbCache {
+    fn get(&mut self, key: &str) -> Option<Vec<u8>> {
+        let bytes = self.items.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|existing| existing == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+        Some(bytes)
+    }
+
+    fn insert(&mut self, key: String, bytes: Vec<u8>) {
+        if self.items.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|existing| existing == &key) {
+                self.order.remove(pos);
+            }
+        } else if self.items.len() >= THUMB_CACHE_MAX
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.items.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.items.insert(key, bytes);
+    }
+}
+
+fn thumb_cache() -> &'static Mutex<ThumbCache> {
+    static CACHE: OnceLock<Mutex<ThumbCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ThumbCache::default()))
+}
+
+fn thumb_client_slot(udid: &str) -> Arc<tokio::sync::Mutex<Option<AfcClient>>> {
+    static CLIENTS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<AfcClient>>>>>> =
+        OnceLock::new();
+    let map = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(udid.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+        .clone()
+}
+
+#[derive(serde::Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadReport {
+    pub uploaded: usize,
+    pub failed: usize,
+    pub bytes: u64,
+    pub remote_dir: String,
+    pub first_error: Option<String>,
+}
+
+/// Upload local PC files to the connected iPhone over AFC.
+/// Files are written in CHUNK-sized blocks to avoid holding large videos in memory.
+pub async fn upload_files_to_phone(
+    udid: &str,
+    local_paths: Vec<String>,
+    remote_dir: &str,
+) -> Result<UploadReport, String> {
+    if local_paths.is_empty() {
+        return Ok(UploadReport {
+            uploaded: 0,
+            failed: 0,
+            bytes: 0,
+            remote_dir: remote_dir.to_string(),
+            first_error: None,
+        });
+    }
+
+    let remote_dir = normalize_remote_dir(remote_dir);
+    let mut afc = files_of(udid).await?;
+    ensure_remote_dir(&mut afc, &remote_dir).await?;
+
+    let mut uploaded = 0usize;
+    let mut failed = 0usize;
+    let mut total_bytes = 0u64;
+    let mut first_error: Option<String> = None;
+
+    for raw_path in local_paths {
+        let local_path = PathBuf::from(&raw_path);
+        let Some(file_name) = local_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+        else {
+            failed += 1;
+            first_error.get_or_insert_with(|| format!("invalid file name: {raw_path}"));
+            continue;
+        };
+
+        let remote_path = unique_remote_path(&mut afc, &remote_dir, file_name).await;
+        match upload_single_file(&mut afc, &local_path, &remote_path).await {
+            Ok(written) => {
+                uploaded += 1;
+                total_bytes += written;
+            }
+            Err(err) => {
+                failed += 1;
+                first_error.get_or_insert(err);
+                if is_connection_error(first_error.as_deref().unwrap_or_default()) {
+                    if let Ok(reconnected) = files_of(udid).await {
+                        afc = reconnected;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(UploadReport {
+        uploaded,
+        failed,
+        bytes: total_bytes,
+        remote_dir,
+        first_error,
+    })
+}
+
+fn normalize_remote_dir(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return "/Rollport".to_string();
+    }
+    let clean: Vec<String> = trimmed
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .map(crate::state::sanitize_folder_name)
+        .collect();
+    if clean.is_empty() {
+        "/Rollport".to_string()
+    } else {
+        format!("/{}", clean.join("/"))
+    }
+}
+
+async fn ensure_remote_dir(afc: &mut AfcClient, remote_dir: &str) -> Result<(), String> {
+    let mut current = String::new();
+    for segment in remote_dir.trim_start_matches('/').split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        current.push('/');
+        current.push_str(segment);
+        if afc.get_file_info(&current).await.is_err() {
+            let _ = within_timeout(
+                CONNECT_PATIENCE,
+                "cannot create folder on iPhone",
+                afc.mk_dir(&current),
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
+async fn unique_remote_path(afc: &mut AfcClient, remote_dir: &str, file_name: &str) -> String {
+    let (stem_part, ext_part) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (file_name, None),
+    };
+
+    for n in 0usize..10_000 {
+        let candidate_name = if n == 0 {
+            file_name.to_string()
+        } else if let Some(ext) = ext_part {
+            format!("{stem_part}_{n}.{ext}")
+        } else {
+            format!("{stem_part}_{n}")
+        };
+        let candidate = format!("{remote_dir}/{candidate_name}");
+        if afc.get_file_info(&candidate).await.is_err() {
+            return candidate;
+        }
+    }
+
+    format!("{remote_dir}/{file_name}")
+}
+
+async fn upload_single_file(
+    afc: &mut AfcClient,
+    local_path: &Path,
+    remote_path: &str,
+) -> Result<u64, String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut source = tokio::fs::File::open(local_path)
+        .await
+        .doing("cannot open local file")?;
+    let mut handle = within_timeout(
+        CONNECT_PATIENCE,
+        "cannot create file on iPhone",
+        afc.open(remote_path, AfcFopenMode::WrOnly),
+    )
+    .await?;
+
+    let write_res: Result<u64, String> = async {
+        let mut buf = vec![0u8; CHUNK];
+        let mut written = 0u64;
+        loop {
+            let n = source
+                .read(&mut buf)
+                .await
+                .doing("cannot read local file")?;
+            if n == 0 {
+                break;
+            }
+            within(
+                "cannot write file to iPhone",
+                handle.write_entire(&buf[..n]),
+            )
+            .await?;
+            written += n as u64;
+        }
+        Ok(written)
+    }
+    .await;
+
+    let closed = within_timeout(
+        CLOSE_PATIENCE,
+        "cannot close file on iPhone",
+        handle.close(),
+    )
+    .await;
+    let written = write_res?;
+    closed?;
+    Ok(written)
 }
 
 /// The phone's own thumbnail of one camera-roll file: a JPEG iOS keeps ready,
 /// about 80 KB. On an iPhone 12 Pro Max with iOS 27, 5703 of 5770 files had
 /// one; the newest few may not yet, and a Live Photo's clip never does.
 pub async fn thumbnail(udid: &str, path: &str) -> Result<Vec<u8>, String> {
-    let mut afc = files_of(udid).await?;
+    let cache_key = format!("{udid}{path}");
+    if let Some(cached) = thumb_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+    {
+        return Ok(cached);
+    }
+
     let place = format!("/PhotoData/Thumbnails/V2{path}/5005.JPG");
+    let slot = thumb_client_slot(udid);
+    let mut guard = slot.lock().await;
 
-    let mut file = within("no thumbnail", afc.open(place, AfcFopenMode::RdOnly)).await?;
-    let read = within("cannot read the thumbnail", file.read_entire()).await;
+    let mut last_error = String::new();
+    for attempt in 0..2 {
+        let afc = match &mut *guard {
+            Some(client) => client,
+            None => match files_of(udid).await {
+                Ok(client) => guard.insert(client),
+                Err(err) => {
+                    last_error = err;
+                    break;
+                }
+            },
+        };
 
-    // idevice asserts when an open file is dropped without being closed: a
-    // panic in a dev build, a leaked descriptor in the one we ship.
-    within("cannot close the thumbnail", file.close()).await?;
+        let mut file = match within_timeout(
+            CONNECT_PATIENCE,
+            "no thumbnail",
+            afc.open(&place, AfcFopenMode::RdOnly),
+        )
+        .await
+        {
+            Ok(file) => file,
+            Err(err) => {
+                // Missing thumbnail on a healthy connection should not force a reconnect.
+                if !is_connection_error(&err) {
+                    return Err(err);
+                }
+                last_error = err;
+                *guard = None;
+                continue;
+            }
+        };
 
-    read
+        let read = within("cannot read the thumbnail", file.read_entire()).await;
+        // idevice asserts when an open file is dropped without being closed: a
+        // panic in a dev build, a leaked descriptor in the one we ship.
+        let closed =
+            within_timeout(CLOSE_PATIENCE, "cannot close the thumbnail", file.close()).await;
+
+        match (read, closed) {
+            (Ok(jpeg), Ok(())) => {
+                thumb_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, jpeg.clone());
+                return Ok(jpeg);
+            }
+            (Err(err), _) | (Ok(_), Err(err)) => {
+                last_error = err;
+                *guard = None;
+                if attempt == 0 {
+                    continue;
+                }
+            }
+        }
+    }
+
+    Err(last_error)
 }
+
+fn is_connection_error(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    lower.contains("stopped responding")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("broken pipe")
+        || lower.contains("connection")
+        || lower.contains("reset")
+        || lower.contains("eof")
+        || lower.contains("usbmuxd")
+        || lower.contains("disconnected")
+        || lower.contains("no longer connected")
+}
+
+const SKIP_EXTENSIONS: [&str; 10] = [
+    "aae", "plist", "thm", "json", "txt", "xml", "db", "sqlite", "log", "ini",
+];
 
 /// Every local photo and video exposed by AFC, with what it weighs and when it
 /// was taken. /DCIM is the ordinary camera roll; newer iOS versions also keep
 /// local Photos assets under /PhotoData/CPLAssets.
-pub async fn walk(app: &AppHandle, udid: &str, ticket: u64) -> Result<Vec<Media>, String> {
+pub async fn walk_with_albums(
+    app: &AppHandle,
+    udid: &str,
+    ticket: u64,
+) -> Result<WalkResult, String> {
     let mut afc = files_of(udid).await?;
 
     let mut media = Vec::new();
@@ -143,14 +502,38 @@ pub async fn walk(app: &AppHandle, udid: &str, ticket: u64) -> Result<Vec<Media>
     )
     .await?;
 
+    let mut albums = Vec::new();
+    let mut album_paths = HashMap::new();
     if let Some(database) = photo_database(&mut afc, udid).await {
         classify_media(&mut media, &database.rows, database.support);
-        add_portrait_renders(&mut afc, &mut media, &database.rows).await?;
+        // Portrait renders are supplementary; a transient read failure there
+        // must not discard the whole camera roll walk and force a full rescan.
+        if let Err(reason) = add_portrait_renders(&mut afc, &mut media, &database.rows).await {
+            eprintln!("skipping portrait renders: {reason}");
+        }
+        albums = database.albums;
+        album_paths = database.album_paths;
     }
 
     mark_live_videos(&mut media);
 
-    Ok(media)
+    // Filter album counts to files that actually exist locally on the phone.
+    let existing_paths: HashSet<String> = media.iter().map(|m| m.path.to_lowercase()).collect();
+    album_paths.retain(|_, set| {
+        set.retain(|p| existing_paths.contains(p));
+        !set.is_empty()
+    });
+    for album in &mut albums {
+        album.count = album_paths.get(&album.id).map_or(0, HashSet::len);
+    }
+    albums.retain(|album| album.count > 0);
+    albums.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+    Ok(WalkResult {
+        media,
+        albums,
+        album_paths,
+    })
 }
 
 async fn walk_media_root(
@@ -173,6 +556,13 @@ async fn walk_media_root(
 
         for name in names {
             if name == "." || name == ".." {
+                continue;
+            }
+
+            // Skip known non-media sidecar files before incurring an AFC stat RPC.
+            if let Some((_, ext)) = name.rsplit_once('.')
+                && SKIP_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+            {
                 continue;
             }
 
@@ -228,6 +618,8 @@ struct PhotoRow {
     burst: Option<String>,
     burst_kind: i64,
     burst_pick: bool,
+    favorite: bool,
+    hidden: bool,
     trashed: bool,
     created: Option<chrono::NaiveDateTime>,
     metadata: MediaMetadata,
@@ -236,6 +628,8 @@ struct PhotoRow {
 struct PhotoDatabase {
     rows: HashMap<String, PhotoRow>,
     support: MediaSupport,
+    albums: Vec<AlbumInfo>,
+    album_paths: HashMap<i64, HashSet<String>>,
 }
 
 struct PhotoSource {
@@ -371,7 +765,8 @@ async fn cache_photo_files(
             Ok(())
         }
         .await;
-        let closed = within("cannot close Photos.sqlite", handle.close()).await;
+        let closed =
+            within_timeout(CLOSE_PATIENCE, "cannot close Photos.sqlite", handle.close()).await;
         result?;
         closed?;
         fs::rename(&partial, &source.local).doing("cannot finish the Photos.sqlite cache")?;
@@ -466,6 +861,8 @@ fn parse_photo_database(path: &Path) -> Result<PhotoDatabase, String> {
         screenshots: has("ZKINDSUBTYPE"),
         slow_motion: has("ZKINDSUBTYPE"),
         portrait_original: has("ZADJUSTMENTSSTATE"),
+        favorites: has("ZFAVORITE"),
+        hidden: has("ZHIDDEN"),
     };
 
     let local_state = expression("ZCLOUDLOCALSTATE");
@@ -483,6 +880,8 @@ fn parse_photo_database(path: &Path) -> Result<PhotoDatabase, String> {
         expression("ZVISIBILITYSTATE"),
         expression("ZTRASHEDSTATE"),
         expression("ZDATECREATED"),
+        expression("ZFAVORITE"),
+        expression("ZHIDDEN"),
     ];
     select.extend([
         expression("ZLATITUDE"),
@@ -543,19 +942,21 @@ fn parse_photo_database(path: &Path) -> Result<PhotoDatabase, String> {
                 burst_pick: visibility == Some(0) || (visibility.is_none() && pick_type & 16 != 0),
                 trashed: row.get::<_, Option<i64>>(11)?.unwrap_or_default() == 1,
                 created: row.get::<_, Option<f64>>(12)?.and_then(apple_date),
+                favorite: row.get::<_, Option<i64>>(13)?.unwrap_or_default() == 1,
+                hidden: row.get::<_, Option<i64>>(14)?.unwrap_or_default() == 1,
                 metadata: MediaMetadata {
-                    latitude: coordinate(row.get(13)?, -90.0, 90.0),
-                    longitude: coordinate(row.get(14)?, -180.0, 180.0),
-                    camera_make: text(row.get(15)?),
-                    camera_model: text(row.get(16)?),
-                    lens_model: text(row.get(17)?),
-                    iso: row.get(18)?,
-                    focal_length: row.get(19)?,
-                    aperture: row.get(20)?,
-                    exposure_time: row.get(21)?,
-                    shutter_speed: row.get(22)?,
-                    title: text(row.get(23)?),
-                    description: text(row.get(24)?),
+                    latitude: coordinate(row.get(15)?, -90.0, 90.0),
+                    longitude: coordinate(row.get(16)?, -180.0, 180.0),
+                    camera_make: text(row.get(17)?),
+                    camera_model: text(row.get(18)?),
+                    lens_model: text(row.get(19)?),
+                    iso: row.get(20)?,
+                    focal_length: row.get(21)?,
+                    aperture: row.get(22)?,
+                    exposure_time: row.get(23)?,
+                    shutter_speed: row.get(24)?,
+                    title: text(row.get(25)?),
+                    description: text(row.get(26)?),
                 },
             })
         })
@@ -563,13 +964,121 @@ fn parse_photo_database(path: &Path) -> Result<PhotoDatabase, String> {
         .collect::<Result<Vec<_>, _>>()
         .doing("cannot read Photos.sqlite")?;
 
+    let rows_map: HashMap<String, PhotoRow> = rows
+        .into_iter()
+        .map(|row| (row.path.to_lowercase(), row))
+        .collect();
+    let (albums, album_paths) = parse_albums(&connection, table);
+
     Ok(PhotoDatabase {
-        rows: rows
-            .into_iter()
-            .map(|row| (row.path.to_lowercase(), row))
-            .collect(),
+        rows: rows_map,
         support,
+        albums,
+        album_paths,
     })
+}
+
+fn parse_albums(
+    connection: &rusqlite::Connection,
+    asset_table: &str,
+) -> (Vec<AlbumInfo>, HashMap<i64, HashSet<String>>) {
+    let Ok(album_cols) = sqlite_columns(connection, "ZGENERICALBUM") else {
+        return (Vec::new(), HashMap::new());
+    };
+    if !album_cols.contains("Z_PK") || !album_cols.contains("ZTITLE") {
+        return (Vec::new(), HashMap::new());
+    }
+
+    // Core Data names the many-to-many join table Z_<N>ASSETS (e.g. Z_28ASSETS).
+    let join_info: Option<(String, String, String)> = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'Z_%ASSETS'")
+        .ok()
+        .and_then(|mut stmt| {
+            let names: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .ok()?
+                .flatten()
+                .collect();
+            for name in names {
+                let Ok(cols) = sqlite_columns(connection, &name) else {
+                    continue;
+                };
+                let album_col = cols.iter().find(|c| c.ends_with("ALBUMS")).cloned();
+                let asset_col = cols.iter().find(|c| c.ends_with("ASSETS")).cloned();
+                if let (Some(ac), Some(sc)) = (album_col, asset_col) {
+                    return Some((name, ac, sc));
+                }
+            }
+            None
+        });
+
+    let Some((join_table, album_col, asset_col)) = join_info else {
+        return (Vec::new(), HashMap::new());
+    };
+
+    let kind_filter = if album_cols.contains("ZKIND") {
+        "AND a.\"ZKIND\" = 2"
+    } else {
+        ""
+    };
+    let trashed_filter = if album_cols.contains("ZTRASHEDSTATE") {
+        "AND COALESCE(a.\"ZTRASHEDSTATE\", 0) = 0"
+    } else {
+        ""
+    };
+
+    let sql = format!(
+        "SELECT a.\"Z_PK\", a.\"ZTITLE\", asset.\"ZDIRECTORY\", asset.\"ZFILENAME\" \
+         FROM \"ZGENERICALBUM\" a \
+         JOIN \"{join_table}\" j ON j.\"{album_col}\" = a.\"Z_PK\" \
+         JOIN \"{asset_table}\" asset ON asset.\"Z_PK\" = j.\"{asset_col}\" \
+         WHERE a.\"ZTITLE\" IS NOT NULL AND trim(a.\"ZTITLE\") != '' {kind_filter} {trashed_filter}"
+    );
+
+    let Ok(mut stmt) = connection.prepare(&sql) else {
+        return (Vec::new(), HashMap::new());
+    };
+
+    let mut titles: HashMap<i64, String> = HashMap::new();
+    let mut album_paths: HashMap<i64, HashSet<String>> = HashMap::new();
+
+    let Ok(iter) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    }) else {
+        return (Vec::new(), HashMap::new());
+    };
+
+    for entry in iter.flatten() {
+        let (id, title, dir, filename) = entry;
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let dir = if dir == "CPLAssets" || dir.starts_with("CPLAssets/") {
+            format!("PhotoData/{dir}")
+        } else {
+            dir
+        };
+        let path = format!("/{}/{filename}", dir.trim_end_matches('/')).to_lowercase();
+        titles.entry(id).or_insert(title);
+        album_paths.entry(id).or_default().insert(path);
+    }
+
+    let albums = titles
+        .into_iter()
+        .map(|(id, name)| AlbumInfo {
+            id,
+            name,
+            count: album_paths.get(&id).map_or(0, HashSet::len),
+        })
+        .collect();
+
+    (albums, album_paths)
 }
 
 fn sqlite_columns(
@@ -626,6 +1135,9 @@ fn classify_media(media: &mut [Media], rows: &HashMap<String, PhotoRow>, support
             .flatten();
         file.classification.screenshot = row.kind == 0 && row.subtype == 10;
         file.classification.slow_motion = row.kind == 1 && row.subtype == 101;
+        file.classification.favorite = row.favorite;
+        file.classification.hidden = row.hidden;
+        file.classification.edited = row.adjusted != 0;
         file.classification.trashed = row.trashed;
     }
 }
@@ -638,7 +1150,17 @@ async fn add_portrait_renders(
     const ROOT: &str = "/PhotoData/Mutations/DCIM";
     let mut pending = vec![ROOT.to_string()];
     let mut renders = Vec::new();
-    let mut originals = Vec::new();
+    let mut portrait_originals = HashSet::new();
+    // Include all adjusted photo assets (portraits and regular edits).
+    let adjusted_photos: HashMap<String, &PhotoRow> = rows
+        .values()
+        .filter(|row| row.kind == 0 && row.adjusted != 0)
+        .map(|row| (stem(&row.path).to_lowercase(), row))
+        .collect();
+
+    if adjusted_photos.is_empty() {
+        return Ok(());
+    }
 
     while let Some(directory) = pending.pop() {
         let names = match within("cannot read PhotoData/Mutations", afc.list_dir(&directory)).await
@@ -649,6 +1171,11 @@ async fn add_portrait_renders(
         };
         for name in names {
             if name == "." || name == ".." {
+                continue;
+            }
+            if let Some((_, ext)) = name.rsplit_once('.')
+                && SKIP_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+            {
                 continue;
             }
             let path = format!("{directory}/{name}");
@@ -668,24 +1195,23 @@ async fn add_portrait_renders(
                 continue;
             };
             let original_stem = format!("/{}", parts[..adjustments].join("/")).to_lowercase();
-            let Some(row) = rows.values().find(|row| {
-                stem(&row.path).to_lowercase() == original_stem
-                    && row.kind == 0
-                    && row.depth == 1
-                    && row.adjusted != 0
-            }) else {
+            let Some(row) = adjusted_photos.get(&original_stem) else {
                 continue;
             };
 
-            originals.push(original_stem);
+            let is_portrait = row.depth == 1;
+            if is_portrait {
+                portrait_originals.insert(original_stem);
+            }
             let mut classification = MediaClassification::default();
             classification.known = true;
             classification.support = media
                 .first()
                 .map(|file| file.classification.support)
                 .unwrap_or_default();
-            classification.portrait = true;
-            classification.portrait_render = true;
+            classification.portrait = is_portrait;
+            classification.portrait_render = is_portrait;
+            classification.edited = true;
             renders.push(Media {
                 path,
                 size: info.size as u64,
@@ -698,7 +1224,7 @@ async fn add_portrait_renders(
     }
 
     for file in media.iter_mut() {
-        if originals.contains(&stem(&file.path).to_lowercase()) {
+        if portrait_originals.contains(&stem(&file.path).to_lowercase()) {
             file.classification.portrait_original = true;
         }
     }
@@ -795,6 +1321,9 @@ const SETTLE: f64 = 8.0;
 
 /// No time left is quoted before the rate has this many seconds behind it.
 const WARM_UP: f64 = 3.0;
+/// Below this rate an ETA is too unstable to show, especially while AFC is
+/// retrying a connection or handling many small files.
+const MIN_ETA_RATE: f64 = 1024.0;
 
 /// A quoted time left counts down with the clock, and is replaced only when it
 /// has stood this long and the fresh estimate is this far from it. Quoted
@@ -807,7 +1336,7 @@ const DRIFT: f64 = 0.1;
 /// none yet or the standing one has drifted.
 fn requote(quote: Option<(f64, f64)>, fresh: Option<f64>, now: f64) -> Option<(f64, f64)> {
     let Some(fresh) = fresh.filter(|_| now >= WARM_UP) else {
-        return quote;
+        return None;
     };
 
     match quote {
@@ -844,6 +1373,85 @@ const METADATA_PROGRESS_BATCH: usize = 100;
 /// Records are committed this many at a time, or this often, whichever first.
 const RECORD_BATCH: usize = 100;
 const RECORD_EVERY: Duration = Duration::from_secs(3);
+const ROOM_CACHE_TTL: Duration = Duration::from_secs(2);
+
+fn retry_backoff(attempt: u32) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(250),
+        1 => Duration::from_millis(750),
+        _ => Duration::from_millis(1500),
+    }
+}
+
+struct RoomCache {
+    available: u64,
+    checked_at: Instant,
+}
+
+impl RoomCache {
+    fn new(destination: &Path) -> Self {
+        Self {
+            available: room(destination),
+            checked_at: Instant::now(),
+        }
+    }
+
+    fn get(&mut self, destination: &Path, force: bool) -> u64 {
+        if force || self.checked_at.elapsed() >= ROOM_CACHE_TTL {
+            self.available = room(destination);
+            self.checked_at = Instant::now();
+        }
+        self.available
+    }
+
+    fn consumed(&mut self, bytes: u64) {
+        self.available = self.available.saturating_sub(bytes);
+    }
+}
+
+#[derive(Default)]
+struct DirIndex {
+    dirs: HashMap<PathBuf, HashMap<(String, Option<String>), Vec<PathBuf>>>,
+}
+
+impl DirIndex {
+    fn candidates(&mut self, parent: &Path, stem: &str, extension: Option<&str>) -> Vec<PathBuf> {
+        let entry = self.dirs.entry(parent.to_path_buf()).or_insert_with(|| {
+            let mut map: HashMap<(String, Option<String>), Vec<PathBuf>> = HashMap::new();
+            let Ok(entries) = fs::read_dir(parent) else {
+                return map;
+            };
+            for item in entries.flatten() {
+                let file_name = item.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                let (raw_stem, raw_ext) = match name.rsplit_once('.') {
+                    Some((s, e)) if !s.is_empty() => (s, Some(e)),
+                    _ => (name, None),
+                };
+                let path = item.path();
+                let ext = raw_ext.map(str::to_lowercase);
+                let exact = raw_stem.to_lowercase();
+                map.entry((exact, ext.clone()))
+                    .or_default()
+                    .push(path.clone());
+                if let Some((base, suffix)) = raw_stem.rsplit_once('_')
+                    && !suffix.is_empty()
+                    && suffix.chars().all(|c| c.is_ascii_digit())
+                {
+                    map.entry((base.to_lowercase(), ext))
+                        .or_default()
+                        .push(path);
+                }
+            }
+            map
+        });
+
+        let key = (stem.to_lowercase(), extension.map(str::to_lowercase));
+        entry.get(&key).cloned().unwrap_or_default()
+    }
+}
 
 /// ExifTool processes run side by side, one per worker. They rewrite files in
 /// the local staging folder, never on the destination: on a network drive
@@ -943,14 +1551,19 @@ impl MetadataWriter {
         settings: MetadataSettings,
         media: &[Media],
     ) -> Result<Option<Self>, String> {
-        if !media.iter().any(|file| metadata_needed(file, settings)) {
+        let needed = media
+            .iter()
+            .filter(|file| metadata_needed(file, settings))
+            .count();
+        if needed == 0 {
             return Ok(None);
         }
 
         let tool = exiftool_path(app).ok_or_else(|| {
             "metadata processing is enabled, but the bundled ExifTool is missing".to_string()
         })?;
-        let tools = (0..EXIFTOOLS)
+        let count = needed.min(EXIFTOOLS);
+        let tools = (0..count)
             .map(|_| ExifTool::start(&tool).map(Mutex::new))
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -1166,6 +1779,7 @@ pub async fn copy_all(
     destination: &Path,
     media: Vec<Media>,
     metadata: Vec<Media>,
+    album_names: HashMap<String, String>,
     settings: Settings,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Report, String> {
@@ -1208,15 +1822,25 @@ pub async fn copy_all(
 
     // Held until the copy returns, and let go by the system if the app dies.
     let (library, layout, _lock) = opened?;
+    let library = Arc::new(Mutex::new(library));
+    let album_names = Arc::new(album_names);
+    let is_network = on_network(destination);
+    let export_format = settings.export_format;
+    let convert_heic = export_format != ExportFormat::Original;
     let mut all_media = metadata;
     all_media.extend(media);
     let fetch = Arc::new(all_media);
     let metadata = MetadataWriter::new(app, metadata_settings, &fetch)?.map(Arc::new);
+    let staging = std::env::temp_dir().join("rollport");
+    if is_network || metadata.is_some() || convert_heic {
+        let _ = fs::create_dir_all(&staging);
+    }
 
     let total = fetch.len();
     let total_bytes = fetch.iter().map(|file| file.size).sum::<u64>();
     let started = Instant::now();
-    let mut announced = Instant::now();
+    let mut announce_tick = tokio::time::interval(ANNOUNCE);
+    announce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // A rate that discounts the past, and the sample it is measured against.
     // Measured on bytes as they stream, not as files finish: four workers
@@ -1225,6 +1849,8 @@ pub async fn copy_all(
     // What the files being copied right now have still to write: the disk
     // does not yet show it.
     let held = Arc::new(Mutex::new(0u64));
+    let room_cache = Arc::new(Mutex::new(RoomCache::new(destination)));
+    let dir_index = Arc::new(Mutex::new(DirIndex::default()));
     let mut rate = 0f64;
     let mut sampled = Instant::now();
     let mut sampled_bytes = 0u64;
@@ -1247,7 +1873,7 @@ pub async fn copy_all(
     let mut metadata_done = Vec::new();
     // Files waiting to be recorded, committed together. One left unrecorded
     // by a crash is on disk, and the next run records it as already there.
-    let mut pending: Vec<&Media> = Vec::new();
+    let mut pending: Vec<Media> = Vec::new();
     let mut flushed = Instant::now();
 
     let timing = Arc::new(Timing::default());
@@ -1272,7 +1898,14 @@ pub async fn copy_all(
             held.clone(),
             metadata.clone(),
         );
-        let (timing, made) = (timing.clone(), made.clone());
+        let (timing, made, room_cache, dir_index, staging, album_names) = (
+            timing.clone(),
+            made.clone(),
+            room_cache.clone(),
+            dir_index.clone(),
+            staging.clone(),
+            album_names.clone(),
+        );
         let (udid, destination, layout) =
             (udid.to_string(), destination.to_path_buf(), layout.clone());
 
@@ -1300,7 +1933,9 @@ pub async fn copy_all(
                             Ok(open) => afc.insert(open),
                             Err(reason) => {
                                 outcome = Err(Failed::File(reason));
-                                tokio::time::sleep(BACKOFF).await;
+                                if attempt + 1 < ATTEMPTS {
+                                    tokio::time::sleep(retry_backoff(attempt)).await;
+                                }
                                 continue;
                             }
                         },
@@ -1311,9 +1946,17 @@ pub async fn copy_all(
                         file,
                         &destination,
                         &layout,
+                        album_names
+                            .get(&file.path.to_lowercase())
+                            .map(String::as_str),
+                        is_network,
+                        export_format,
+                        &staging,
                         &cancel,
                         &streamed,
                         &held,
+                        &room_cache,
+                        &dir_index,
                         metadata.as_deref(),
                         metadata_settings,
                         index < metadata_count,
@@ -1326,12 +1969,15 @@ pub async fn copy_all(
                         break;
                     }
 
-                    // It may have been the connection rather than the file, and
-                    // a dead one would fail the next two attempts just as fast.
-                    afc = None;
+                    // Drop the AFC connection only when the failure looks transport-related.
+                    // Keeping a healthy connection avoids reconnect storms across workers.
+                    if matches!(&outcome, Err(Failed::File(reason)) if is_connection_error(reason))
+                    {
+                        afc = None;
+                    }
 
                     if attempt + 1 < ATTEMPTS {
-                        tokio::time::sleep(BACKOFF).await;
+                        tokio::time::sleep(retry_backoff(attempt)).await;
                     }
                 }
 
@@ -1346,138 +1992,205 @@ pub async fn copy_all(
     // for a sender that never sends.
     drop(tx);
 
-    while let Some((index, outcome)) = rx.recv().await {
-        let file = &fetch[index];
-        // A fresh copy had its metadata written too; without marking it, the
-        // next run offers every file it just imported again.
-        let metadata_candidate = match &outcome {
-            Ok(Copied::Fetched) => index < metadata_count || metadata.is_some(),
-            Ok(Copied::Already) => index < metadata_count,
-            _ => false,
-        };
+    let emit_progress = |app: &AppHandle,
+                         started: Instant,
+                         streamed: &AtomicU64,
+                         sampled: &mut Instant,
+                         sampled_bytes: &mut u64,
+                         rate: &mut f64,
+                         quote: &mut Option<(f64, f64)>,
+                         done: usize,
+                         total: usize,
+                         bytes: u64,
+                         total_bytes: u64,
+                         latest: &Option<String>| {
+        let over = sampled.elapsed().as_secs_f64();
+        let arrived = streamed.load(Ordering::Relaxed);
 
-        done += 1;
-        bytes += file.size;
+        if over > 0.0 {
+            let just_now = arrived.saturating_sub(*sampled_bytes) as f64 / over;
+            let weight = 1.0 - (-over / SETTLE).exp();
 
-        let recording = Instant::now();
-        let recorded = match outcome {
-            Ok(Copied::Fetched) => {
-                if index < metadata_count {
-                    updated += 1;
-                }
-                imported += 1;
-                landed.push(file);
-                copied_bytes += file.size;
-
-                // A Live Photo's clip has no thumbnail; its still stands for it.
-                if !file.is_live_video() {
-                    latest = Some(file.path.clone());
-                }
-
-                pending.push(file);
-                Ok(())
-            }
-            // It was already on disk but the folder had never been told.
-            // Recording it is what stops it being offered as new for ever.
-            Ok(Copied::Already) => {
-                if index < metadata_count {
-                    updated += 1;
-                }
-                pending.push(file);
-                Ok(())
-            }
-            // A folder that cannot be written to is the end of the run: every
-            // file left would fail the same way, three times each, with a
-            // timeout between.
-            Err(Failed::Folder(reason)) => Err(reason),
-            // What fits is copied; the rest waits for space. Not a failure, and
-            // not the end: the files in flight finish, and a smaller one later
-            // in the list may still fit. Said once, at the end.
-            Err(Failed::Full) => {
-                full = true;
-                Ok(())
-            }
-            // A file we cannot read is one file, not the end of the run. The
-            // rest of the camera roll is still worth copying, and the folder
-            // will offer this one again next time.
-            Err(Failed::File(reason)) => {
-                lost.add(name_of(&file.path), reason, cancel.load(Ordering::Relaxed));
-                Ok(())
-            }
-        };
-        let recorded = recorded.and_then(|()| {
-            if pending.len() >= RECORD_BATCH || flushed.elapsed() >= RECORD_EVERY {
-                flushed = Instant::now();
-                library.record_all(&std::mem::take(&mut pending))
+            *rate = if *rate == 0.0 {
+                just_now
             } else {
-                Ok(())
-            }
-        });
-        Timing::add(&timing.record, recording);
+                *rate + (just_now - *rate) * weight
+            };
 
-        if done % TIMING_EVERY == 0 {
-            timing.log(
-                destination,
+            *sampled = Instant::now();
+            *sampled_bytes = arrived;
+        }
+
+        let fresh = (*rate > MIN_ETA_RATE)
+            .then(|| total_bytes.saturating_sub(arrived) as f64 / *rate)
+            .filter(|eta| eta.is_finite());
+        let now = started.elapsed().as_secs_f64();
+        *quote = requote(*quote, fresh, now);
+
+        let shown_bytes = bytes.max(arrived).min(total_bytes);
+        with(app, |state| {
+            state.progress(Progress {
                 done,
-                streamed.load(Ordering::Relaxed),
-                started.elapsed(),
-            );
-        }
+                total,
+                bytes: shown_bytes,
+                total_bytes,
+                eta: quote.map(|(left, at)| (left - (now - at)).max(0.0) as u64),
+                latest: latest.clone(),
+            })
+        });
+    };
 
-        if let Err(reason) = recorded {
-            cancel.store(true, Ordering::Relaxed);
-            fatal.get_or_insert(reason);
-        } else if metadata_candidate {
-            metadata_done.push(key(file));
-            if metadata_done.len() >= METADATA_PROGRESS_BATCH {
-                if let Err(reason) = library.mark_metadata_migrated(&metadata_done) {
-                    cancel.store(true, Ordering::Relaxed);
-                    fatal.get_or_insert(reason);
-                } else {
-                    metadata_done.clear();
-                }
-            }
-        }
-
-        // Often enough to look alive, rarely enough not to flood the window.
-        if announced.elapsed() >= ANNOUNCE || done == total {
-            announced = Instant::now();
-
-            // Weighted by how long the sample took, so the smoothing does not
-            // change meaning when the announcements bunch up or spread out.
-            let over = sampled.elapsed().as_secs_f64();
-
-            let arrived = streamed.load(Ordering::Relaxed);
-
-            if over > 0.0 {
-                let just_now = arrived.saturating_sub(sampled_bytes) as f64 / over;
-                let weight = 1.0 - (-over / SETTLE).exp();
-
-                rate = if rate == 0.0 {
-                    just_now
-                } else {
-                    rate + (just_now - rate) * weight
-                };
-
-                sampled = Instant::now();
-                sampled_bytes = arrived;
-            }
-
-            // What is still to fetch, over the speed it is being fetched at.
-            let fresh = (rate > 1.0).then(|| total_bytes.saturating_sub(arrived) as f64 / rate);
-            let now = started.elapsed().as_secs_f64();
-            quote = requote(quote, fresh, now);
-
-            with(app, |state| {
-                state.progress(Progress {
+    loop {
+        tokio::select! {
+            _ = announce_tick.tick() => {
+                // Keep progress and ETA moving even while workers stream large videos.
+                emit_progress(
+                    app,
+                    started,
+                    &streamed,
+                    &mut sampled,
+                    &mut sampled_bytes,
+                    &mut rate,
+                    &mut quote,
                     done,
                     total,
                     bytes,
                     total_bytes,
-                    eta: quote.map(|(left, at)| (left - (now - at)).max(0.0) as u64),
-                    latest: latest.clone(),
-                })
-            });
+                    &latest,
+                );
+            }
+            received = rx.recv() => {
+                let Some((index, outcome)) = received else {
+                    break;
+                };
+
+                let file = &fetch[index];
+                // A fresh copy had its metadata written too; without marking it, the
+                // next run offers every file it just imported again.
+                let metadata_candidate = match &outcome {
+                    Ok(Copied::Fetched) => index < metadata_count || metadata.is_some(),
+                    Ok(Copied::Already) => index < metadata_count,
+                    _ => false,
+                };
+
+                done += 1;
+                bytes += file.size;
+
+                let recording = Instant::now();
+                let recorded = match outcome {
+                    Ok(Copied::Fetched) => {
+                        if index < metadata_count {
+                            updated += 1;
+                        }
+                        imported += 1;
+                        landed.push(file);
+                        copied_bytes += file.size;
+
+                        // A Live Photo's clip has no thumbnail; its still stands for it.
+                        if !file.is_live_video() {
+                            latest = Some(file.path.clone());
+                        }
+
+                        pending.push(file.clone());
+                        Ok(())
+                    }
+                    // It was already on disk but the folder had never been told.
+                    // Recording it is what stops it being offered as new for ever.
+                    Ok(Copied::Already) => {
+                        if index < metadata_count {
+                            updated += 1;
+                        }
+                        pending.push(file.clone());
+                        Ok(())
+                    }
+                    // A folder that cannot be written to is the end of the run: every
+                    // file left would fail the same way, three times each, with a
+                    // timeout between.
+                    Err(Failed::Folder(reason)) => Err(reason),
+                    // What fits is copied; the rest waits for space. Not a failure, and
+                    // not the end: the files in flight finish, and a smaller one later
+                    // in the list may still fit. Said once, at the end.
+                    Err(Failed::Full) => {
+                        full = true;
+                        Ok(())
+                    }
+                    // A file we cannot read is one file, not the end of the run. The
+                    // rest of the camera roll is still worth copying, and the folder
+                    // will offer this one again next time.
+                    Err(Failed::File(reason)) => {
+                        lost.add(name_of(&file.path), reason, cancel.load(Ordering::Relaxed));
+                        Ok(())
+                    }
+                };
+                let recorded = if let Err(reason) = recorded {
+                    Err(reason)
+                } else if !pending.is_empty()
+                    && (pending.len() >= RECORD_BATCH || flushed.elapsed() >= RECORD_EVERY)
+                {
+                    flushed = Instant::now();
+                    let batch = std::mem::take(&mut pending);
+                    let lib = library.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let refs: Vec<&Media> = batch.iter().collect();
+                        lib.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_all(&refs)
+                    })
+                    .await
+                    .doing("cannot record the import")?
+                } else {
+                    Ok(())
+                };
+                Timing::add(&timing.record, recording);
+
+                if done % TIMING_EVERY == 0 {
+                    timing.log(
+                        destination,
+                        done,
+                        streamed.load(Ordering::Relaxed),
+                        started.elapsed(),
+                    );
+                }
+
+                if let Err(reason) = recorded {
+                    cancel.store(true, Ordering::Relaxed);
+                    fatal.get_or_insert(reason);
+                } else if metadata_candidate {
+                    metadata_done.push(key(file));
+                    if metadata_done.len() >= METADATA_PROGRESS_BATCH {
+                        let batch = std::mem::take(&mut metadata_done);
+                        let lib = library.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            lib.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .mark_metadata_migrated(&batch)
+                        })
+                        .await
+                        .doing("cannot record metadata progress")?;
+                        if let Err(reason) = res {
+                            cancel.store(true, Ordering::Relaxed);
+                            fatal.get_or_insert(reason);
+                        }
+                    }
+                }
+
+                if done == total {
+                    emit_progress(
+                        app,
+                        started,
+                        &streamed,
+                        &mut sampled,
+                        &mut sampled_bytes,
+                        &mut rate,
+                        &mut quote,
+                        done,
+                        total,
+                        bytes,
+                        total_bytes,
+                        &latest,
+                    );
+                }
+            }
         }
     }
 
@@ -1495,14 +2208,41 @@ pub async fn copy_all(
         }
     }
 
-    if let Err(reason) = library.record_all(&pending) {
-        fatal.get_or_insert(reason);
+    if !pending.is_empty() {
+        let batch = std::mem::take(&mut pending);
+        let lib = library.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&Media> = batch.iter().collect();
+            lib.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_all(&refs)
+        })
+        .await
+        .doing("cannot record the import");
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) | Err(reason) => {
+                fatal.get_or_insert(reason);
+            }
+        }
     }
 
-    if !metadata_done.is_empty()
-        && let Err(reason) = library.mark_metadata_migrated(&metadata_done)
-    {
-        fatal.get_or_insert(reason);
+    if !metadata_done.is_empty() {
+        let batch = std::mem::take(&mut metadata_done);
+        let lib = library.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            lib.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_metadata_migrated(&batch)
+        })
+        .await
+        .doing("cannot record metadata progress");
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) | Err(reason) => {
+                fatal.get_or_insert(reason);
+            }
+        }
     }
 
     timing.log(
@@ -1733,9 +2473,15 @@ async fn copy(
     file: &Media,
     destination: &Path,
     layout: &str,
-    cancel: &AtomicBool,
+    album: Option<&str>,
+    is_network: bool,
+    export_format: ExportFormat,
+    staging: &Path,
+    cancel: &Arc<AtomicBool>,
     streamed: &AtomicU64,
     held: &Mutex<u64>,
+    room_cache: &Mutex<RoomCache>,
+    dir_index: &Mutex<DirIndex>,
     metadata_writer: Option<&MetadataWriter>,
     metadata_settings: MetadataSettings,
     metadata_existing: bool,
@@ -1744,7 +2490,17 @@ async fn copy(
 ) -> Result<Copied, Failed> {
     let mut at = Instant::now();
     let name = name_of(&file.path);
-    let rendered = render(layout, name, local(file.taken()));
+    let mut rendered = render_with_album(layout, name, local(file.taken()), album);
+    let convert_ext = export_format.extension();
+    let should_convert = convert_ext.is_some()
+        && !metadata_existing
+        && matches!(extension(&file.path).as_deref(), Some("heic" | "heif"));
+    if should_convert
+        && let Some(ext) = convert_ext
+        && let Some((stem_part, _)) = rendered.rsplit_once('.')
+    {
+        rendered = format!("{stem_part}.{ext}");
+    }
 
     // A layout is checked before a folder is allowed to keep it, but one may
     // have been written into rollport-library.db by hand or by an older run. Leaving the
@@ -1784,6 +2540,7 @@ async fn copy(
         file.size,
         file.mtime.and_utc().timestamp(),
         metadata_existing || metadata_needed(file, metadata_settings),
+        dir_index,
     )
     .is_some()
     {
@@ -1795,64 +2552,66 @@ async fn copy(
     at = Timing::add(&timing.check, at);
 
     // Room for this file beside the ones still arriving, held until it is
-    // whole or gone. While they arrive it waits for them: what they land is
-    // what the room is, and they may be smaller than they promised. Alone, a
-    // file that does not fit does not fit.
+    // whole or gone. Use a short-TTL cache so network drives are not queried
+    // on every single file.
+    let mut force_room_check = false;
     let mut room_held = loop {
-        match Held::take(held, room(destination), file.size) {
+        let available = room_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(destination, force_room_check);
+        match Held::take(held, available, file.size) {
             Ok(room_held) => break room_held,
             Err(arriving) if arriving > 0 => {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Failed::File("stopped".into()));
                 }
+                force_room_check = true;
                 tokio::time::sleep(BACKOFF).await;
             }
-            Err(_) => return Err(Failed::Full),
+            Err(_) => {
+                if !force_room_check {
+                    force_room_check = true;
+                    continue;
+                }
+                return Err(Failed::Full);
+            }
         }
     };
     at = Timing::add(&timing.room, at);
     timing.fetched.fetch_add(1, Ordering::Relaxed);
 
-    // One file, one scratch name. Four workers can render one final name — the
-    // {name} layout gives IMG_0001.HEIC to a shot in every folder on the phone —
-    // and a name that was only asked about is still free when the bytes arrive.
-    // So the scratch name is where the file lives on the phone, which nothing
-    // else shares, and the real name is taken once there is a whole file for it.
-    // It sits at the top of the folder, where the next run looks for leftovers,
-    // whatever subfolder the layout puts the file in.
-    let partial = destination.join(scratch_name(&file.path));
-
     // Nothing half-written survives a failure. `Partial` removes the file on
-    // any early return, and is disarmed once the rename has happened.
-    struct Partial<'a>(Option<&'a Path>);
+    // any early return, and is disarmed once the file is whole.
+    struct Partial(Option<PathBuf>);
 
-    impl Drop for Partial<'_> {
+    impl Drop for Partial {
         fn drop(&mut self) {
-            if let Some(path) = self.0 {
+            if let Some(path) = &self.0 {
                 let _ = fs::remove_file(path);
             }
         }
     }
 
-    let mut clean = Partial(Some(&partial));
-
-    // A file that gets metadata is fetched and rewritten on this computer's
-    // own disk, then crosses to the folder once. ExifTool rewrites a file in
-    // place, and in the folder, on a network drive, that is the whole file
-    // read back and sent again.
+    let mut clean = Partial(None);
     let metadata_writer = metadata_writer.filter(|_| metadata_needed(file, metadata_settings));
-    let staged = match metadata_writer {
-        Some(_) => {
-            let staging = std::env::temp_dir().join("rollport");
-            fs::create_dir_all(&staging).on_disk("cannot make the staging folder")?;
-            Some(staging.join(scratch_name(&file.path)))
-        }
-        None => None,
-    };
-    let _clean_staged = Partial(staged.as_deref());
-    let fetched_to = staged.as_deref().unwrap_or(&partial);
+    let use_staging = is_network || metadata_writer.is_some() || should_convert;
 
-    let mut handle = within(
+    let (write_path, direct_file) = if use_staging {
+        (staging.join(scratch_name(&file.path)), None)
+    } else {
+        let (path, created) = claim(target.clone())?;
+        clean.0 = Some(path.clone());
+        (path, Some(created))
+    };
+    let _clean_staged = if use_staging {
+        Partial(Some(write_path.clone()))
+    } else {
+        Partial(None)
+    };
+
+    let mut handle = within_timeout(
+        CONNECT_PATIENCE,
         "cannot open the file on the iPhone",
         afc.open(&*file.path, AfcFopenMode::RdOnly),
     )
@@ -1865,10 +2624,14 @@ async fn copy(
     // panicked worker in a dev build and a leaked descriptor in the one we
     // ship — and either way a file that is never reported, which is how a run
     // that ran out of disk finished saying nothing went wrong.
+    let mtime = SystemTime::from(file.mtime.and_utc());
     let read: Result<u64, Failed> = async {
-        let mut sink = tokio::fs::File::create(fetched_to)
-            .await
-            .on_disk("cannot write the file")?;
+        let mut sink = match direct_file {
+            Some(file) => tokio::fs::File::from_std(file),
+            None => tokio::fs::File::create(&write_path)
+                .await
+                .on_disk("cannot write the file")?,
+        };
         let mut at = Instant::now();
         loop {
             // Between files is too late to stop when the file is a four-gigabyte
@@ -1891,43 +2654,29 @@ async fn copy(
                 .on_disk("cannot write the file")?;
             at = Timing::add(&timing.write, at);
             streamed.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            // Staged bytes are not in the folder yet; they count once copied.
-            if staged.is_none() {
-                room_held.wrote(bytes.len() as u64);
-            }
         }
 
         // write_all only fills tokio's buffer: the last chunk's error arrives
         // here or nowhere, and on a full disk that chunk is the short one.
         sink.flush().await.on_disk("cannot write the file")?;
 
-        // No sync_data per file: on a network drive or a hard disk it cost
-        // more than the copy itself. The file is whole and closed before it is
-        // recorded, which an app crash cannot undo; only the machine losing
-        // power in the seconds after can, and then the photo is still on the
-        // phone.
         Timing::add(&timing.write, at);
 
         // What the disk holds, not what the phone sent.
         let sink = sink.into_std().await;
         let written = sink.metadata().on_disk("cannot write the file")?.len();
-
-        // The photo is from when it was taken, not from when it was copied.
-        // Set through the handle already open: reopening the file by name is
-        // three more trips to a network drive. A staged file gets its date
-        // once it reaches the folder.
-        if staged.is_none() {
-            let _ = sink.set_modified(SystemTime::from(file.mtime.and_utc()));
+        if !use_staging {
+            let _ = sink.set_modified(mtime);
         }
         Ok(written)
     }
     .await;
 
     at = Instant::now();
-    let closed = within("cannot close the file", handle.close())
+    let closed = within_timeout(CLOSE_PATIENCE, "cannot close the file", handle.close())
         .await
         .map_err(Failed::File);
-    at = Timing::add(&timing.close, at);
+    Timing::add(&timing.close, at);
 
     // What went wrong with the file first, and only then what went wrong with
     // letting go of it.
@@ -1944,99 +2693,175 @@ async fn copy(
         )));
     }
 
-    if let (Some(metadata_writer), Some(staged)) = (metadata_writer, &staged) {
+    let mut converted_cleanup = Partial(None);
+    let upload_source = if should_convert {
+        let ext = convert_ext.unwrap_or("jpg");
+        let converted = staging.join(format!("{}.{ext}", scratch_name(&file.path)));
+        converted_cleanup.0 = Some(converted.clone());
+        let src = write_path.clone();
+        let dst = converted.clone();
+        tokio::task::spawn_blocking(move || convert_heic(&src, &dst, export_format))
+            .await
+            .map_err(|e| Failed::File(format!("HEIC conversion stopped: {e}")))?
+            .map_err(Failed::File)?;
+        converted
+    } else {
+        write_path.clone()
+    };
+
+    // Apply metadata AFTER conversion so EXIF fields survive JPEG/PNG re-encoding.
+    if let Some(metadata_writer) = metadata_writer {
         metadata_writer
-            .apply(staged, &file.metadata, metadata_settings, timing.clone())
+            .apply(
+                &upload_source,
+                &file.metadata,
+                metadata_settings,
+                timing.clone(),
+            )
             .await
             .map_err(|reason| Failed::File(format!("cannot write metadata: {reason}")))?;
-
-        at = Instant::now();
-        let copied = tokio::fs::copy(staged, &partial)
-            .await
-            .on_disk("cannot write the file")?;
-        room_held.wrote(copied);
-        let _ = fs::File::options()
-            .write(true)
-            .open(&partial)
-            .and_then(|done| done.set_modified(SystemTime::from(file.mtime.and_utc())));
-        at = Timing::add(&timing.stage, at);
     }
 
-    // Only a whole file gets the real name.
-    publish(&partial, target).await?;
+    if use_staging {
+        // The upload: the finished file, once, under its real name. No sync_data:
+        // on a network drive it cost more than the copy itself, and until the run
+        // records the file the photo is still on the phone.
+        at = Instant::now();
+        let (path, sink) = claim(target)?;
+        clean.0 = Some(path);
+        let copied = copy_staged_chunked(upload_source, sink, mtime, cancel.clone())
+            .await
+            .map_err(|e| match e {
+                StageCopyError::Stopped => Failed::File("stopped".into()),
+                StageCopyError::Io(io) => Err::<(), _>(io)
+                    .on_disk("cannot write the file")
+                    .unwrap_err(),
+                StageCopyError::Join(msg) => Failed::File(format!("upload stopped: {msg}")),
+            })?;
+        room_held.wrote(copied);
+        room_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .consumed(copied);
+        at = Timing::add(&timing.stage, at);
+    } else {
+        room_held.wrote(written);
+        room_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .consumed(written);
+    }
 
+    // Whole: it stays.
     clean.0 = None;
     Timing::add(&timing.publish, at);
 
     Ok(Copied::Fetched)
 }
 
-/// Gives a whole file its real name, or the first free one after it
-/// (`claim`'s _1, _2), in one step: a rename that refuses to replace a name
-/// already taken. Claiming the name first and then renaming over it is
-/// four trips to a network drive for what this does in one.
-#[cfg(windows)]
-async fn publish(partial: &Path, target: PathBuf) -> Result<PathBuf, Failed> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-
-    let wide = |path: &Path| {
-        path.as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<u16>>()
+#[cfg(target_os = "macos")]
+fn convert_heic(source: &Path, dest: &Path, format: ExportFormat) -> Result<(), String> {
+    let target_fmt = match format {
+        ExportFormat::Png => "png",
+        _ => "jpeg",
     };
-    let from = wide(partial);
-    let mut volatile = 0;
-    let mut n = 0;
-
-    loop {
-        let candidate = numbered(&target, n);
-        let to = wide(&candidate);
-
-        // No MOVEFILE_REPLACE_EXISTING: a taken name is an error, not a loss.
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
-            return Ok(candidate);
-        }
-
-        let error = std::io::Error::last_os_error();
-        match error.raw_os_error() {
-            // ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
-            Some(80 | 183) => n += 1,
-            // ERROR_FILE_INVALID: a mounted cloud drive (RaiDrive and the
-            // like) still uploading the file it was just handed. Waiting is
-            // the cure; after that it is this file that failed, not the
-            // folder, and the run goes on.
-            Some(1006) if volatile < RENAME_PATIENCE => {
-                volatile += 1;
-                tokio::time::sleep(BACKOFF * volatile).await;
-            }
-            Some(1006) => {
-                return Err(Failed::File(
-                    "the drive kept the file busy after it was written (Windows error 1006)".into(),
-                ));
-            }
-            _ => return Err::<PathBuf, _>(error).on_disk("cannot rename the file"),
-        }
+    let mut cmd = Command::new("sips");
+    cmd.args(["-s", "format", target_fmt]);
+    if format == ExportFormat::Jpeg {
+        cmd.args(["-s", "formatOptions", "92"]);
     }
+    let output = cmd
+        .args([
+            &*source.to_string_lossy(),
+            "--out",
+            &*dest.to_string_lossy(),
+        ])
+        .output()
+        .doing("cannot run sips for HEIC conversion")?;
+    if !output.status.success() {
+        return Err(format!(
+            "HEIC conversion failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
-/// Tries at a rename a cloud drive is still busy with, each waiting longer:
-/// about eleven seconds in all.
 #[cfg(windows)]
-const RENAME_PATIENCE: u32 = 9;
-
-#[cfg(not(windows))]
-async fn publish(partial: &Path, target: PathBuf) -> Result<PathBuf, Failed> {
-    let target = claim(target)?;
-
-    if let Err(reason) = fs::rename(partial, &target).on_disk("cannot rename the file") {
-        // The name was reserved for a file that never made it.
-        let _ = fs::remove_file(&target);
-        return Err(reason);
+fn convert_heic(source: &Path, dest: &Path, format: ExportFormat) -> Result<(), String> {
+    let src = source.to_string_lossy().replace('\'', "''");
+    let dst = dest.to_string_lossy().replace('\'', "''");
+    let encoder_setup = match format {
+        ExportFormat::Png => "$enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder;",
+        _ => {
+            "$enc = New-Object System.Windows.Media.Imaging.JpegBitmapEncoder; $enc.QualityLevel = 92;"
+        }
+    };
+    let script = format!(
+        "Add-Type -AssemblyName PresentationCore; \
+         $in = [System.IO.File]::OpenRead('{src}'); \
+         try {{ \
+           $dec = [System.Windows.Media.Imaging.BitmapDecoder]::Create($in, [System.Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat, [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad); \
+           {encoder_setup} \
+           $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($dec.Frames[0])); \
+           $out = [System.IO.File]::Create('{dst}'); \
+           try {{ $enc.Save($out) }} finally {{ $out.Dispose() }} \
+         }} finally {{ $in.Dispose() }}"
+    );
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .doing("cannot start PowerShell for HEIC conversion")?;
+    if !output.status.success() || !dest.is_file() {
+        return Err(
+            "HEIC conversion failed (install the HEIF Image Extensions from Microsoft Store, or switch Output format to Original)"
+                .into(),
+        );
     }
+    Ok(())
+}
 
-    Ok(target)
+#[cfg(not(any(target_os = "macos", windows)))]
+fn convert_heic(_source: &Path, _dest: &Path, _format: ExportFormat) -> Result<(), String> {
+    Err("HEIC conversion is not available on this platform yet".into())
+}
+
+enum StageCopyError {
+    Stopped,
+    Io(std::io::Error),
+    Join(String),
+}
+
+async fn copy_staged_chunked(
+    source_path: PathBuf,
+    mut sink: fs::File,
+    mtime: SystemTime,
+    cancel: Arc<AtomicBool>,
+) -> Result<u64, StageCopyError> {
+    let copied = tokio::task::spawn_blocking(move || -> Result<u64, StageCopyError> {
+        let mut source = BufReader::with_capacity(
+            CHUNK,
+            fs::File::open(source_path).map_err(StageCopyError::Io)?,
+        );
+        let mut buf = vec![0u8; CHUNK];
+        let mut total = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(StageCopyError::Stopped);
+            }
+            let n = source.read(&mut buf).map_err(StageCopyError::Io)?;
+            if n == 0 {
+                break;
+            }
+            sink.write_all(&buf[..n]).map_err(StageCopyError::Io)?;
+            total += n as u64;
+        }
+        let _ = sink.set_modified(mtime);
+        Ok(total)
+    })
+    .await
+    .map_err(|e| StageCopyError::Join(e.to_string()))??;
+    Ok(copied)
 }
 
 /// The target itself, then the target suffixed _1, _2 and so on.
@@ -2061,6 +2886,7 @@ fn existing_target(
     size: u64,
     mtime: i64,
     allow_size_change: bool,
+    dir_index: &Mutex<DirIndex>,
 ) -> Option<PathBuf> {
     let matches = |candidate: &Path| {
         let metadata = fs::metadata(candidate).ok()?;
@@ -2089,26 +2915,22 @@ fn existing_target(
     let parent = target.parent()?;
     let stem = target.file_stem()?.to_str()?;
     let extension = target.extension().and_then(|extension| extension.to_str());
-    fs::read_dir(parent)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|candidate| {
-            let Some(candidate_stem) = candidate.file_stem().and_then(|stem| stem.to_str()) else {
-                return false;
-            };
-            let suffixed = candidate_stem
-                .strip_prefix(&format!("{stem}_"))
-                .is_some_and(|suffix| {
-                    !suffix.is_empty() && suffix.chars().all(|character| character.is_ascii_digit())
-                });
-            (candidate_stem == stem || suffixed)
-                && candidate
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    == extension
-                && matches(candidate).is_some()
-        })
+    let candidates = dir_index
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .candidates(parent, stem, extension);
+
+    candidates.into_iter().find(|candidate| {
+        let Some(candidate_stem) = candidate.file_stem().and_then(|stem| stem.to_str()) else {
+            return false;
+        };
+        let suffixed = candidate_stem
+            .strip_prefix(&format!("{stem}_"))
+            .is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.chars().all(|character| character.is_ascii_digit())
+            });
+        (candidate_stem == stem || suffixed) && matches(candidate).is_some()
+    })
 }
 
 /// One file's share of the room on the disk, from before its first byte
@@ -2152,8 +2974,7 @@ impl Drop for Held<'_> {
 /// the file, not by finding the name free: two workers asking the same question
 /// a moment apart both hear yes, and the second one lands on the first one's
 /// photo. Creating it is the question and the answer in one step.
-#[cfg_attr(windows, allow(dead_code))]
-pub fn claim(target: PathBuf) -> Result<PathBuf, Failed> {
+pub fn claim(target: PathBuf) -> Result<(PathBuf, fs::File), Failed> {
     for n in 0.. {
         let candidate = numbered(&target, n);
 
@@ -2162,7 +2983,7 @@ pub fn claim(target: PathBuf) -> Result<PathBuf, Failed> {
             .create_new(true)
             .open(&candidate)
         {
-            Ok(_) => return Ok(candidate),
+            Ok(created) => return Ok((candidate, created)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(Failed::Folder(format!("cannot write the file: {e}"))),
         }
@@ -2202,12 +3023,13 @@ fn is_iphone(vendor: &str, product: &str) -> bool {
             || (product.starts_with("190") && (b'1'..=b'5').contains(&bytes[3])))
 }
 
-/// How often a phone that waits for trust is asked again. Each question is a
-/// fresh pairing request, keys and all: every second is faster than a person
-/// can reach for a phone, and in a debug build the keys alone cost more.
-const ASK_AGAIN: Duration = Duration::from_secs(3);
+/// How often a phone that waits for trust is asked again. Fast enough to feel
+/// immediate once a cable is plugged in or the phone is unlocked.
+const ASK_AGAIN: Duration = Duration::from_millis(1500);
 
 pub fn watch(app: AppHandle) {
+    let mut known = HashMap::new();
+
     loop {
         // A new runtime each time, so a panic leaves nothing of the last one
         // running: dropping it cancels every ask.
@@ -2216,7 +3038,9 @@ pub fn watch(app: AppHandle) {
             .build()
             .expect("failed to build the usbmuxd runtime");
 
-        match std::panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(watch_once(&app)))) {
+        match std::panic::catch_unwind(AssertUnwindSafe(|| {
+            runtime.block_on(watch_once(&app, &mut known))
+        })) {
             Ok(Ok(())) => {}
             // On Linux, udev starts usbmuxd when an iPhone is plugged in and
             // stops it after the last one leaves: silence there means no phone.
@@ -2235,29 +3059,60 @@ pub fn watch(app: AppHandle) {
     }
 }
 
-async fn watch_once(app: &AppHandle) -> Result<(), String> {
+async fn watch_once(app: &AppHandle, known: &mut HashMap<String, Device>) -> Result<(), String> {
     // USBMUXD_SOCKET_ADDRESS moves every connection, as it does for
     // libimobiledevice's tools.
     let addr = UsbmuxdAddr::from_env_var().doing("bad usbmuxd address")?;
-    let mut muxer = tokio::time::timeout(PATIENCE, addr.connect(0))
+    let mut muxer = tokio::time::timeout(MUX_PATIENCE, addr.connect(0))
         .await
         .map_err(|_| "usbmuxd did not answer".to_string())?
         .doing("usbmuxd is unreachable")?;
-    // usbmuxd replays an Attached for every device already plugged in, so this
-    // reports the current state before it reports any change.
-    let mut events = tokio::time::timeout(PATIENCE, muxer.listen())
+    // Take a snapshot before listening. It prevents a listener reconnect from
+    // briefly making an already attached phone look disconnected.
+    let devices = tokio::time::timeout(MUX_PATIENCE, muxer.get_devices())
         .await
         .map_err(|_| "usbmuxd did not answer".to_string())?
         .doing("usbmuxd is unreachable")?;
-    heard(app, Devices::Listed(Vec::new()));
+    let mut events = tokio::time::timeout(MUX_PATIENCE, muxer.listen())
+        .await
+        .map_err(|_| "usbmuxd did not answer".to_string())?
+        .doing("usbmuxd is unreachable")?;
 
     // Each attached phone with its status once known. Asks run beside this
     // loop, so an unplug is heard while a phone is still being asked.
-    let mut roster: Vec<(u32, Option<Device>, AbortHandle)> = Vec::new();
+    let mut roster: Vec<(u32, String, Option<Device>, AbortHandle)> = Vec::new();
+    let mut pending_disconnects: HashMap<String, Instant> = HashMap::new();
     let mut asks = JoinSet::new();
     let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel();
     let mut check = tokio::time::interval(SILENT);
+    let mut grace_tick = tokio::time::interval(Duration::from_millis(250));
+    grace_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let wifi_epoch = WIFI_EPOCH.load(Ordering::Relaxed);
     let mut alone = false;
+
+    for device in devices
+        .into_iter()
+        .filter(|device| device.connection_type == Connection::Usb || wifi_allowed())
+    {
+        let id = device.device_id;
+        let udid = device.udid.clone();
+        if roster.iter().any(|(_, existing, ..)| existing == &udid) {
+            continue;
+        }
+        let cached = known.get(&udid).cloned();
+        roster.push((id, udid, cached, asks.spawn(ask(device, answer.clone()))));
+    }
+    heard(
+        app,
+        Devices::Listed(
+            roster
+                .iter()
+                .filter_map(|(_, _, status, _)| status.clone())
+                .collect(),
+        ),
+    );
+
+    const DISCONNECT_GRACE: Duration = Duration::from_millis(1500);
 
     loop {
         tokio::select! {
@@ -2265,30 +3120,67 @@ async fn watch_once(app: &AppHandle) -> Result<(), String> {
             // an iPhone on the cable and none listed, twice in a row, is that.
             _ = check.tick() => {
                 let was = alone;
-                alone = roster.is_empty() && iphone_on_usb();
+                alone = roster.is_empty() && pending_disconnects.is_empty() && iphone_on_usb();
                 if was && alone {
                     heard(app, Devices::Unavailable { reason: "usbmuxd lists no iPhone, but one is plugged in".into() });
                 }
                 continue;
+            }
+            _ = grace_tick.tick() => {
+                // Immediately refresh the device roster when the Wi-Fi toggle changes.
+                if WIFI_EPOCH.load(Ordering::Relaxed) != wifi_epoch {
+                    return Ok(());
+                }
+                if pending_disconnects.is_empty() {
+                    continue;
+                }
+                let expired: Vec<String> = pending_disconnects
+                    .iter()
+                    .filter(|(_, at)| at.elapsed() >= DISCONNECT_GRACE)
+                    .map(|(udid, _)| udid.clone())
+                    .collect();
+                if expired.is_empty() {
+                    continue;
+                }
+                for udid in expired {
+                    pending_disconnects.remove(&udid);
+                }
             }
             event = events.next() => match event {
                 // A phone that is also paired over Wi-Fi is attached twice, once
                 // per transport, under one udid. This app imports over the
                 // cable, and the window would list the same phone twice.
                 Some(Ok(UsbmuxdListenEvent::Connected(device)))
-                    if device.connection_type != Connection::Usb => continue,
+                    if device.connection_type != Connection::Usb && !wifi_allowed() => continue,
                 Some(Ok(UsbmuxdListenEvent::Connected(device))) => {
                     let id = device.device_id;
-                    roster.push((id, None, asks.spawn(ask(device, answer.clone()))));
+                    let udid = device.udid.clone();
+                    pending_disconnects.remove(&udid);
+                    if !roster.iter().any(|(attached, existing, ..)| *attached == id || existing == &udid) {
+                        let cached = known.get(&udid).cloned();
+                        roster.push((id, udid, cached, asks.spawn(ask(device, answer.clone()))));
+                    }
                     continue;
                 }
-                Some(Ok(UsbmuxdListenEvent::Disconnected(id))) => roster.retain(|(attached, _, asking)| {
-                    let stays = *attached != id;
-                    if !stays {
-                        asking.abort();
+                Some(Ok(UsbmuxdListenEvent::Disconnected(id))) => {
+                    let mut dropped_ready: Option<String> = None;
+                    roster.retain(|(attached, udid, status, asking)| {
+                        let stays = *attached != id;
+                        if !stays {
+                            asking.abort();
+                            if matches!(status, Some(Device::Ready { .. })) {
+                                dropped_ready = Some(udid.clone());
+                            }
+                        }
+                        stays
+                    });
+                    // Wait briefly before reporting a disconnect for a ready phone:
+                    // brief USB re-enumerations should not abort an active copy.
+                    if let Some(udid) = dropped_ready {
+                        pending_disconnects.insert(udid, Instant::now());
+                        continue;
                     }
-                    stays
-                }),
+                }
                 Some(Err(e)) => return Err(format!("usbmuxd is unreachable: {e}")),
                 None => return Ok(()),
             },
@@ -2298,22 +3190,32 @@ async fn watch_once(app: &AppHandle) -> Result<(), String> {
                 let Some(entry) = roster.iter_mut().find(|(attached, ..)| *attached == id) else {
                     continue;
                 };
-                entry.1 = Some(status);
+                if matches!(status, Device::Ready { .. }) {
+                    pending_disconnects.remove(status.udid());
+                    known.insert(status.udid().to_string(), status.clone());
+                }
+                entry.2 = Some(status);
             }
         }
 
         // A JoinSet keeps each finished ask until it is joined.
         while asks.try_join_next().is_some() {}
 
-        heard(
-            app,
-            Devices::Listed(
-                roster
-                    .iter()
-                    .filter_map(|(_, status, _)| status.clone())
-                    .collect(),
-            ),
-        );
+        let mut listed: Vec<Device> = roster
+            .iter()
+            .filter_map(|(_, _, status, _)| status.clone())
+            .collect();
+        // Keep ready devices that are within the disconnect grace window visible
+        // so transient USB glitches do not immediately stop an active import.
+        for udid in pending_disconnects.keys() {
+            if !listed.iter().any(|device| device.udid() == udid)
+                && let Some(cached) = known.get(udid)
+            {
+                listed.push(cached.clone());
+            }
+        }
+
+        heard(app, Devices::Listed(listed));
     }
 }
 
@@ -2367,12 +3269,14 @@ pub async fn describe(device: &UsbmuxdDevice) -> Result<(String, String), Need> 
     // nothing does on Linux, and nothing does anywhere once trust has been
     // reset. So when there is none we ask for it ourselves, which is the thing
     // that puts the Trust prompt on the phone.
-    let pairing = match tokio::time::timeout(TRUST, provider.get_pairing_file()).await {
+    let pairing = match tokio::time::timeout(HANDSHAKE_PATIENCE, provider.get_pairing_file()).await
+    {
         Ok(Ok(pairing)) => pairing,
         _ => trust(device).await?,
     };
 
-    let mut lockdown = within(
+    let mut lockdown = within_timeout(
+        HANDSHAKE_PATIENCE,
         "lockdown refused the connection",
         LockdownClient::connect(&provider),
     )
@@ -2380,17 +3284,18 @@ pub async fn describe(device: &UsbmuxdDevice) -> Result<(String, String), Need> 
 
     // A record usbmuxd still holds but the phone has forgotten — trust reset on
     // the phone, or a record carried over from another machine. Lockdown says
-    // InvalidHostID and will go on saying it every three seconds for ever, so
+    // InvalidHostID and will go on saying it every few seconds for ever, so
     // the record is asked for again, which is what puts the prompt back.
-    let refused = match tokio::time::timeout(PATIENCE, lockdown.start_session(&pairing)).await {
-        Ok(Ok(_)) => None,
-        Ok(Err(refused)) => Some(refused),
-        Err(_) => {
-            return Err(Need::from(
-                "lockdown refused the session: the iPhone stopped responding".to_string(),
-            ));
-        }
-    };
+    let refused =
+        match tokio::time::timeout(HANDSHAKE_PATIENCE, lockdown.start_session(&pairing)).await {
+            Ok(Ok(_)) => None,
+            Ok(Err(refused)) => Some(refused),
+            Err(_) => {
+                return Err(Need::from(
+                    "lockdown refused the session: the iPhone stopped responding".to_string(),
+                ));
+            }
+        };
 
     if let Some(refused) = refused {
         // Trusted, but locked: the same ask as a locked phone that has not
@@ -2404,13 +3309,15 @@ pub async fn describe(device: &UsbmuxdDevice) -> Result<(String, String), Need> 
 
         let pairing = trust(device).await?;
 
-        lockdown = within(
+        lockdown = within_timeout(
+            HANDSHAKE_PATIENCE,
             "lockdown refused the connection",
             LockdownClient::connect(&provider),
         )
         .await?;
 
-        within(
+        within_timeout(
+            HANDSHAKE_PATIENCE,
             "lockdown refused the session",
             lockdown.start_session(&pairing),
         )
@@ -2432,15 +3339,21 @@ pub async fn describe(device: &UsbmuxdDevice) -> Result<(String, String), Need> 
 /// every other tool on this computer sees.
 async fn trust(device: &UsbmuxdDevice) -> Result<PairingFile, Need> {
     let addr = UsbmuxdAddr::from_env_var().doing("bad usbmuxd address")?;
-    let mut muxer = within("usbmuxd is unreachable", addr.connect(0)).await?;
+    let mut muxer = within_timeout(MUX_PATIENCE, "usbmuxd is unreachable", addr.connect(0)).await?;
     let provider = device.to_provider(addr, "rollport");
 
     // usbmuxd's own name for this computer. Using it as the host identity makes
     // the pairing the same on every run without the app having to remember
     // anything of its own.
-    let buid = within("usbmuxd gave no host identity", muxer.get_buid()).await?;
+    let buid = within_timeout(
+        MUX_PATIENCE,
+        "usbmuxd gave no host identity",
+        muxer.get_buid(),
+    )
+    .await?;
 
-    let mut lockdown = within(
+    let mut lockdown = within_timeout(
+        HANDSHAKE_PATIENCE,
         "lockdown refused the connection",
         LockdownClient::connect(&provider),
     )
@@ -2453,7 +3366,8 @@ async fn trust(device: &UsbmuxdDevice) -> Result<PairingFile, Need> {
                 .serialize()
                 .doing("cannot read the pairing back")?;
 
-            within(
+            within_timeout(
+                MUX_PATIENCE,
                 "usbmuxd would not save the pairing",
                 muxer.save_pair_record(&device.udid, record),
             )
@@ -2482,7 +3396,8 @@ fn need_of(refused: Option<IdeviceError>) -> Need {
 }
 
 pub async fn value(lockdown: &mut LockdownClient, key: &str) -> Result<String, String> {
-    within(
+    within_timeout(
+        HANDSHAKE_PATIENCE,
         &format!("lockdown gave no {key}"),
         lockdown.get_value(Some(key), None),
     )
@@ -2688,9 +3603,12 @@ mod tests {
 
         let wanted = dir.join("IMG_0001.HEIC");
 
-        assert_eq!(claim(wanted.clone()).unwrap(), wanted);
-        assert_eq!(claim(wanted.clone()).unwrap(), dir.join("IMG_0001_1.HEIC"));
-        assert_eq!(claim(wanted).unwrap(), dir.join("IMG_0001_2.HEIC"));
+        assert_eq!(claim(wanted.clone()).unwrap().0, wanted);
+        assert_eq!(
+            claim(wanted.clone()).unwrap().0,
+            dir.join("IMG_0001_1.HEIC")
+        );
+        assert_eq!(claim(wanted).unwrap().0, dir.join("IMG_0001_2.HEIC"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2705,7 +3623,7 @@ mod tests {
 
         for (wanted, second) in [("IMG", "IMG_1"), ("a.b.HEIC", "a.b_1.HEIC")] {
             claim(dir.join(wanted)).unwrap();
-            assert_eq!(claim(dir.join(wanted)).unwrap(), dir.join(second));
+            assert_eq!(claim(dir.join(wanted)).unwrap().0, dir.join(second));
         }
 
         let _ = fs::remove_dir_all(&dir);

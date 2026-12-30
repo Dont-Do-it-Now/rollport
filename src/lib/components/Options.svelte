@@ -1,5 +1,8 @@
 <script lang="ts">
     import { tick } from "svelte"
+    import { cubicOut } from "svelte/easing"
+    import { prefersReducedMotion } from "svelte/motion"
+    import { slide } from "svelte/transition"
     import { invoke } from "@tauri-apps/api/core"
     import ChevronDown from "@lucide/svelte/icons/chevron-down"
     import FolderOpen from "@lucide/svelte/icons/folder-open"
@@ -11,6 +14,8 @@
         selectionOf,
         tell,
         when,
+        type AlbumInfo,
+        type ExportFormat,
         type Folder,
         type MediaCounts,
         type MediaSelection,
@@ -29,11 +34,17 @@
         range,
         counts,
         support,
+        albums = [],
+        selectedAlbum = null,
+        allowWifi = false,
     }: {
         folder: Extract<Folder, { folder: "known" }>
         range: Range
         counts: MediaCounts
         support: MediaSupport
+        albums?: AlbumInfo[]
+        selectedAlbum?: number | null
+        allowWifi?: boolean
     } = $props()
 
     const onrange = (range: Range) => tell("set_range", { range })
@@ -141,6 +152,8 @@
         onlayout(pattern)
     }
 
+    const section =
+        "bg-subtle/60 px-4 py-1.5 text-[11px] font-semibold tracking-wider text-muted uppercase"
     const row = "relative flex h-10 items-center gap-3 px-4"
     // The ring sits inside the row: the panel scrolls, and clips anything
     // drawn outside it. Important, to win over the ring in design.css, which
@@ -156,6 +169,7 @@
     ]
 
     const selection = $derived(selectionOf(folder.takes))
+    const still = $derived(prefersReducedMotion.current)
     let mediaOpen = $state(false)
     let metadataOpen = $state(false)
     type OptionKey = keyof MediaSelection
@@ -265,6 +279,25 @@
         { value: OWN, label: "A pattern of your own", detail: ownDetail },
     ]
 
+    const FORMATS: { value: ExportFormat; label: string }[] = [
+        { value: "original", label: "Original (HEIC / MOV)" },
+        { value: "jpeg", label: "Convert HEIC to JPEG" },
+        { value: "png", label: "Convert HEIC to PNG" },
+    ]
+
+    const ALBUM_ITEMS = $derived([
+        { value: "all", label: "All albums" },
+        ...albums.map((album) => ({
+            value: String(album.id),
+            label: `${album.name} (${album.count})`,
+        })),
+    ])
+
+    function pickAlbum(value: string) {
+        const albumId = value === "all" ? null : Number(value)
+        tell("set_album_filter", { albumId })
+    }
+
     const input =
         "h-7 min-w-0 cursor-text rounded-md border border-line bg-subtle px-2 select-text transition-colors hover:border-edge"
 </script>
@@ -283,6 +316,7 @@
 {/snippet}
 
 <div class="divide-y divide-line">
+    <p class={section}>Import filters</p>
     <!-- A row and the fields it opens are one group: no line between them. -->
     <div>
         <Menu
@@ -300,7 +334,13 @@
         </Menu>
 
         {#if range.range === "between"}
-            <div class="flex items-center gap-2 px-4 pb-3 text-xs tabular-nums">
+            <div
+                transition:slide={{
+                    duration: still ? 0 : 200,
+                    easing: cubicOut,
+                }}
+                class="flex items-center gap-2 px-4 pb-3 text-xs tabular-nums"
+            >
                 <input
                     type="date"
                     value={from}
@@ -336,7 +376,9 @@
                 <span>{mediaOpen ? "Hide" : "Choose"}</span>
                 <ChevronDown
                     size={12}
-                    class={mediaOpen ? "rotate-180" : ""}
+                    class="transition-transform duration-220 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none {mediaOpen
+                        ? 'rotate-180'
+                        : ''}"
                     aria-hidden="true"
                 />
             </span>
@@ -345,6 +387,10 @@
         {#if mediaOpen}
             <div
                 id="{id}-media-types"
+                transition:slide={{
+                    duration: still ? 0 : 240,
+                    easing: cubicOut,
+                }}
                 class="divide-y divide-line py-2"
                 aria-label="Media types"
             >
@@ -383,6 +429,70 @@
                     <p class="px-4 pt-2 pb-1 text-xs text-muted">
                         This iPhone does not expose photo type information.
                     </p>
+                {:else}
+                    <label
+                        class="flex min-h-9 items-center gap-3 px-4 text-sm {!support.favorites
+                            ? 'opacity-50'
+                            : 'cursor-pointer'}"
+                    >
+                        <input
+                            type="checkbox"
+                            checked={selection.favoritesOnly}
+                            disabled={!support.favorites}
+                            onchange={(event) =>
+                                setOption(
+                                    "favoritesOnly",
+                                    event.currentTarget.checked,
+                                )}
+                            class="h-4 w-4 accent-ink"
+                        />
+                        <span class="min-w-0 flex-1 truncate"
+                            >Favorites only</span
+                        >
+                        <span class="text-muted tabular-nums"
+                            >{counts.favorites}</span
+                        >
+                    </label>
+                    <label
+                        class="flex min-h-9 items-center gap-3 px-4 text-sm {!support.hidden
+                            ? 'opacity-50'
+                            : 'cursor-pointer'}"
+                    >
+                        <input
+                            type="checkbox"
+                            checked={selection.includeHidden}
+                            disabled={!support.hidden}
+                            onchange={(event) =>
+                                setOption(
+                                    "includeHidden",
+                                    event.currentTarget.checked,
+                                )}
+                            class="h-4 w-4 accent-ink"
+                        />
+                        <span class="min-w-0 flex-1 truncate"
+                            >Include hidden</span
+                        >
+                        <span class="text-muted tabular-nums"
+                            >{counts.hidden}</span
+                        >
+                    </label>
+                    <label
+                        class="flex min-h-9 cursor-pointer items-center gap-3 px-4 text-sm"
+                    >
+                        <input
+                            type="checkbox"
+                            checked={selection.includeEdited}
+                            onchange={(event) =>
+                                setOption(
+                                    "includeEdited",
+                                    event.currentTarget.checked,
+                                )}
+                            class="h-4 w-4 accent-ink"
+                        />
+                        <span class="min-w-0 flex-1 truncate"
+                            >Include edited</span
+                        >
+                    </label>
                 {/if}
             </div>
         {/if}
@@ -401,13 +511,22 @@
                 <span>{metadataOpen ? "Hide" : "Choose"}</span>
                 <ChevronDown
                     size={12}
-                    class={metadataOpen ? "rotate-180" : ""}
+                    class="transition-transform duration-220 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none {metadataOpen
+                        ? 'rotate-180'
+                        : ''}"
                     aria-hidden="true"
                 />
             </span>
         </button>
         {#if metadataOpen}
-            <div id="{id}-metadata" class="divide-y divide-line py-2">
+            <div
+                id="{id}-metadata"
+                transition:slide={{
+                    duration: still ? 0 : 240,
+                    easing: cubicOut,
+                }}
+                class="divide-y divide-line py-2"
+            >
                 {#each metadataKinds as kind (kind.key)}
                     <Menu
                         value={folder.metadata[kind.key]}
@@ -433,6 +552,56 @@
             </div>
         {/if}
     </div>
+
+    {#if albums.length > 0}
+        <Menu
+            value={selectedAlbum === null ? "all" : String(selectedAlbum)}
+            items={ALBUM_ITEMS}
+            onchoose={pickAlbum}
+            label="Album filter"
+            class={trigger}
+        >
+            <span class="text-muted" aria-hidden="true">Album</span>
+            {@render answer(
+                selectedAlbum === null
+                    ? "All albums"
+                    : (albums.find((album) => album.id === selectedAlbum)
+                          ?.name ?? "All albums"),
+            )}
+        </Menu>
+    {/if}
+
+    <p class={section}>Output & metadata</p>
+
+    <Menu
+        value={folder.exportFormat}
+        items={FORMATS}
+        onchoose={(value) =>
+            tell("set_export_format", { format: value as ExportFormat })}
+        label="Output format"
+        class={trigger}
+    >
+        <span class="text-muted" aria-hidden="true">Output format</span>
+        {@render answer(
+            FORMATS.find((item) => item.value === folder.exportFormat)?.label ??
+                "Original (HEIC / MOV)",
+        )}
+    </Menu>
+
+    <p class={section}>Connection</p>
+
+    <label class="{row} cursor-pointer">
+        <span class="text-muted">Allow Wi-Fi devices</span>
+        <input
+            type="checkbox"
+            checked={allowWifi}
+            onchange={(event) =>
+                tell("set_allow_wifi", { allow: event.currentTarget.checked })}
+            class="ml-auto h-4 w-4 accent-ink"
+        />
+    </label>
+
+    <p class={section}>Destination</p>
 
     <button
         type="button"
@@ -469,7 +638,13 @@
         {#if own}
             <!-- The field is positioned, so its focus ring paints over the
                      highlighted row above it, which is positioned too. -->
-            <div class="px-4 pb-3">
+            <div
+                transition:slide={{
+                    duration: still ? 0 : 200,
+                    easing: cubicOut,
+                }}
+                class="px-4 pb-3"
+            >
                 <input
                     bind:this={field}
                     type="text"
@@ -510,7 +685,11 @@
                         <span class="font-mono whitespace-nowrap"
                             >{"{mtime:%Y-%m-%d}"}</span
                         >
-                        is the date it was taken, and
+                        is the date it was taken,
+                        <span class="font-mono whitespace-nowrap"
+                            >{"{album}"}</span
+                        >
+                        is the album name, and
                         <span class="font-mono">/</span> makes a folder.
                     {/if}
                 </p>
