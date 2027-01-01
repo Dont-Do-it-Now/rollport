@@ -221,3 +221,14 @@ test("duplicate entries in first page and a wrong response offset are handled sa
         ["a"],
     )
 })
+
+test("modal focus cycles at first/last and recovers from outside focus", async () => {
+    const { dialogFocusTarget } = await import("./browse.ts")
+    assert.equal(dialogFocusTarget(0, 4, true), 3)
+    assert.equal(dialogFocusTarget(3, 4, false), 0)
+    assert.equal(dialogFocusTarget(1, 4, false), null)
+    assert.equal(dialogFocusTarget(-1, 4, false), 0)
+    assert.equal(dialogFocusTarget(-1, 4, true), 3)
+    assert.equal(dialogFocusTarget(0, 1, false), 0)
+    assert.equal(dialogFocusTarget(0, 0, false), null)
+})

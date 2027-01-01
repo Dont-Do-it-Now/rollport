@@ -100,3 +100,18 @@ export function createBrowseLoader(
         },
     }
 }
+
+// Return only wrap targets; ordinary Tab movement is left to the browser.
+// Independent modal behavior compared with Radix Dialog focus scope (MIT).
+// https://github.com/radix-ui/primitives/blob/c86dc05ec93f24ef1a1475d551124abd7335365a/packages/react/dialog/src/dialog.tsx
+export function dialogFocusTarget(
+    activeIndex: number,
+    count: number,
+    reverse: boolean,
+): number | null {
+    if (count <= 0) return null
+    if (activeIndex < 0) return reverse ? count - 1 : 0
+    if (reverse && activeIndex === 0) return count - 1
+    if (!reverse && activeIndex === count - 1) return 0
+    return null
+}

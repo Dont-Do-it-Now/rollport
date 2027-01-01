@@ -210,7 +210,7 @@
     }
 
     function shortcut(event: KeyboardEvent) {
-        if (summaryDialog?.open) return
+        if (summaryDialog?.open || browserOpen) return
         // An open menu takes Esc first and marks it handled; it closes alone.
         if (event.key === "Escape" && !event.defaultPrevented) {
             options = false

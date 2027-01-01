@@ -1,7 +1,11 @@
 <script lang="ts">
     import { convertFileSrc, invoke } from "@tauri-apps/api/core"
-    import { onDestroy } from "svelte"
-    import { createBrowseLoader, type BrowseState } from "$lib/browse"
+    import { onDestroy, onMount } from "svelte"
+    import {
+        createBrowseLoader,
+        dialogFocusTarget,
+        type BrowseState,
+    } from "$lib/browse"
     import { cubicOut } from "svelte/easing"
     import { prefersReducedMotion } from "svelte/motion"
     import { fade, fly } from "svelte/transition"
@@ -58,7 +62,48 @@
         (snapshot) => (browse = snapshot),
         PAGE_SIZE,
     )
-    onDestroy(loader.dispose)
+    let dialog: HTMLDivElement
+    let closeButton: HTMLButtonElement
+    let opener: HTMLElement | null = null
+    onMount(() => {
+        opener =
+            document.activeElement instanceof HTMLElement
+                ? document.activeElement
+                : null
+        closeButton?.focus()
+    })
+    onDestroy(() => {
+        loader.dispose()
+        if (opener?.isConnected) opener.focus({ preventScroll: true })
+    })
+
+    function handleDialogKey(event: KeyboardEvent) {
+        if (event.defaultPrevented) return
+        if (event.key === "Escape") {
+            event.preventDefault()
+            onclose()
+            return
+        }
+        if (event.key !== "Tab") return
+        const focusable = Array.from(
+            dialog.querySelectorAll<HTMLElement>(
+                'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ),
+        ).filter(
+            (element) =>
+                element.tabIndex >= 0 && element.getClientRects().length > 0,
+        )
+        const active = focusable.indexOf(document.activeElement as HTMLElement)
+        const target = dialogFocusTarget(
+            active,
+            focusable.length,
+            event.shiftKey,
+        )
+        if (!focusable.length || target !== null) {
+            event.preventDefault()
+            if (target !== null) focusable[target]?.focus()
+        }
+    }
 
     const load = (reset: boolean) =>
         loader.load(reset, activeAlbum, favoritesOnly)
@@ -90,6 +135,8 @@
     }
 </script>
 
+<svelte:window onkeydown={handleDialogKey} />
+
 <button
     type="button"
     aria-label="Close browser"
@@ -100,7 +147,9 @@
 ></button>
 
 <div
+    bind:this={dialog}
     role="dialog"
+    aria-modal="true"
     aria-label="Browse iPhone library"
     transition:fly={{ y: 12, duration: still ? 0 : 240, easing: cubicOut }}
     class="fixed inset-3 z-50 flex flex-col overflow-hidden rounded-2xl border border-line bg-canvas shadow-2xl"
@@ -113,6 +162,7 @@
         <div class="ml-auto flex items-center gap-1.5">
             <button
                 type="button"
+                aria-pressed={favoritesOnly}
                 onclick={() => (favoritesOnly = !favoritesOnly)}
                 class="flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors {favoritesOnly
                     ? 'border-ink bg-ink text-canvas'
@@ -123,6 +173,7 @@
             </button>
             <button
                 type="button"
+                bind:this={closeButton}
                 onclick={onclose}
                 aria-label="Close"
                 class="grid size-7 place-items-center rounded-full text-muted transition-colors hover:bg-element hover:text-ink"
@@ -138,6 +189,7 @@
         >
             <button
                 type="button"
+                aria-pressed={activeAlbum === null}
                 onclick={() => (activeAlbum = null)}
                 class="shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors {activeAlbum ===
                 null
@@ -149,6 +201,7 @@
             {#each albums as album (album.id)}
                 <button
                     type="button"
+                    aria-pressed={activeAlbum === album.id}
                     onclick={() => (activeAlbum = album.id)}
                     class="shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors {activeAlbum ===
                     album.id
@@ -189,6 +242,7 @@
                     {@const checked = selected[item.path] === true}
                     <button
                         type="button"
+                        aria-pressed={checked}
                         onclick={() => toggle(item.path)}
                         title={`${item.name} · ${size(item.size)}`}
                         class="group relative aspect-square overflow-hidden rounded-lg border bg-subtle transition-all {checked
