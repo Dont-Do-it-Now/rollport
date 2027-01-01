@@ -1,0 +1,150 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import {
+    createBrowseLoader,
+    type BrowseQuery,
+    type BrowseState,
+} from "./browse.ts"
+import type { BrowseItem, BrowsePage } from "./flow.ts"
+
+const item = (path: string): BrowseItem => ({
+    path,
+    name: path,
+    size: 1,
+    mtime: 0,
+    isVideo: false,
+    isLiveVideo: false,
+    favorite: false,
+    hidden: false,
+    edited: false,
+})
+function fixture() {
+    const pending: {
+        query: BrowseQuery
+        resolve: (page: BrowsePage) => void
+        reject: () => void
+    }[] = []
+    let state: BrowseState = {
+        items: [],
+        total: 0,
+        loading: false,
+        error: false,
+    }
+    const loader = createBrowseLoader(
+        (query) =>
+            new Promise<BrowsePage>((resolve, reject) =>
+                pending.push({
+                    query,
+                    resolve,
+                    reject: () => reject(new Error("synthetic failure")),
+                }),
+            ),
+        (next) => {
+            state = next
+        },
+        2,
+    )
+    const request = (index: number) => {
+        const entry = pending[index]
+        assert.ok(entry, `missing request ${index}`)
+        return entry
+    }
+    const reply = (index: number, names: string[], total = names.length) => {
+        const { query, resolve } = request(index)
+        resolve({
+            items: names.map(item),
+            total,
+            offset: query.offset,
+            limit: query.limit,
+            albums: [],
+        })
+    }
+    return { loader, pending, request, reply, state: () => state }
+}
+
+test("changing filters discards stale responses and hides previous results immediately", async () => {
+    const f = fixture()
+    const initial = f.loader.load(true, null, false)
+    f.reply(0, ["all"])
+    await initial
+    const old = f.loader.load(true, 1, false)
+    assert.deepEqual(f.state().items, [])
+    const current = f.loader.load(true, 2, true)
+    f.reply(2, ["current"])
+    await current
+    f.reply(1, ["obsolete"])
+    await old
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["current"],
+    )
+    assert.equal(f.state().loading, false)
+})
+
+test("a stale load-more cannot append to a new filter or end its loading indicator", async () => {
+    const f = fixture()
+    const initial = f.loader.load(true, null, false)
+    f.reply(0, ["a", "b"], 4)
+    await initial
+    const append = f.loader.load(false, null, false)
+    const reset = f.loader.load(true, 1, true)
+    assert.equal(f.request(1).query.offset, 2)
+    assert.equal(f.request(2).query.offset, 0)
+    f.reply(1, ["c", "d"], 4)
+    await append
+    assert.deepEqual(f.state().items, [])
+    assert.equal(f.state().loading, true)
+    f.reply(2, ["favorite"])
+    await reset
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["favorite"],
+    )
+})
+
+test("load-more requests are serialized and an append failure can be retried", async () => {
+    const f = fixture()
+    const initial = f.loader.load(true, null, false)
+    f.reply(0, ["a", "b"], 4)
+    await initial
+    const append = f.loader.load(false, null, false)
+    const duplicate = f.loader.load(false, null, false)
+    assert.equal(f.pending.length, 2)
+    f.request(1).reject()
+    await append
+    await duplicate
+    assert.equal(f.state().error, true)
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["a", "b"],
+    )
+    const retry = f.loader.load(false, null, false)
+    assert.equal(f.request(2).query.offset, 2)
+    f.reply(2, ["c", "d"], 4)
+    await retry
+    assert.equal(f.state().error, false)
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["a", "b", "c", "d"],
+    )
+})
+
+test("a failed current first page reports error; stale failures and disposal do not publish", async () => {
+    const f = fixture()
+    const old = f.loader.load(true, 1, false)
+    const current = f.loader.load(true, 2, false)
+    f.request(0).reject()
+    await old
+    assert.equal(f.state().loading, true)
+    assert.equal(f.state().error, false)
+    f.request(1).reject()
+    await current
+    assert.equal(f.state().error, true)
+    assert.equal(f.state().loading, false)
+    const late = f.loader.load(true, 3, false)
+    const before = f.state()
+    f.loader.dispose()
+    f.reply(2, ["late"])
+    await late
+    assert.equal(f.state(), before)
+})

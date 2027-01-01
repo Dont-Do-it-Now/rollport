@@ -1,5 +1,7 @@
 <script lang="ts">
     import { convertFileSrc, invoke } from "@tauri-apps/api/core"
+    import { onDestroy } from "svelte"
+    import { createBrowseLoader, type BrowseState } from "$lib/browse"
     import { cubicOut } from "svelte/easing"
     import { prefersReducedMotion } from "svelte/motion"
     import { fade, fly } from "svelte/transition"
@@ -15,7 +17,6 @@
         size,
         tell,
         type AlbumInfo,
-        type BrowseItem,
         type BrowsePage,
     } from "$lib/flow"
 
@@ -34,9 +35,15 @@
 
     let activeAlbum = $state<number | null>(null)
     let favoritesOnly = $state(false)
-    let items = $state<BrowseItem[]>([])
-    let total = $state(0)
-    let loading = $state(false)
+    let browse = $state<BrowseState>({
+        items: [],
+        total: 0,
+        loading: false,
+        error: false,
+    })
+    const items = $derived(browse.items)
+    const total = $derived(browse.total)
+    const loading = $derived(browse.loading)
     let selected = $state<Record<string, boolean>>({})
 
     const selectedPaths = $derived(
@@ -44,24 +51,15 @@
     )
     const thumb = (path: string) => convertFileSrc(`${udid}${path}`, "thumb")
 
-    async function load(reset: boolean) {
-        loading = true
-        try {
-            const offset = reset ? 0 : items.length
-            const page = await invoke<BrowsePage>("browse_media", {
-                albumId: activeAlbum,
-                favoritesOnly,
-                offset,
-                limit: PAGE_SIZE,
-            })
-            total = page.total
-            items = reset ? page.items : [...items, ...page.items]
-        } catch (err) {
-            console.error("browse_media", err)
-        } finally {
-            loading = false
-        }
-    }
+    const loader = createBrowseLoader(
+        (query) => invoke<BrowsePage>("browse_media", query),
+        (snapshot) => (browse = snapshot),
+        PAGE_SIZE,
+    )
+    onDestroy(loader.dispose)
+
+    const load = (reset: boolean) =>
+        loader.load(reset, activeAlbum, favoritesOnly)
 
     $effect(() => {
         void activeAlbum
@@ -170,6 +168,15 @@
                     aria-hidden="true"
                 />
             </div>
+        {:else if items.length === 0 && browse.error}
+            <div
+                class="flex h-full flex-col items-center justify-center gap-3 text-xs text-muted"
+            >
+                Could not load the library.
+                <Button variant="secondary" onclick={() => load(true)}
+                    >Try again</Button
+                >
+            </div>
         {:else if items.length === 0}
             <div class="grid h-full place-items-center text-xs text-muted">
                 No matching media found.
@@ -238,7 +245,9 @@
                     >
                         {loading
                             ? "Loading…"
-                            : `Load more (${count(total - items.length)})`}
+                            : browse.error
+                              ? "Could not load more · Try again"
+                              : `Load more (${count(total - items.length)})`}
                     </Button>
                 </div>
             {/if}
@@ -249,7 +258,8 @@
         <button
             type="button"
             onclick={selectLoaded}
-            class="text-xs font-medium text-muted hover:text-ink"
+            disabled={items.length === 0}
+            class="text-xs font-medium text-muted hover:text-ink disabled:opacity-50"
         >
             Select loaded
         </button>

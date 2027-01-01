@@ -1086,9 +1086,11 @@
 {/if}
 
 {#if browserOpen && shown && flow.roll?.roll === "done"}
-    <Browser
-        udid={shown.udid}
-        albums={flow.roll.albums}
-        onclose={() => (browserOpen = false)}
-    />
+    {#key shown.udid}
+        <Browser
+            udid={shown.udid}
+            albums={flow.roll.albums}
+            onclose={() => (browserOpen = false)}
+        />
+    {/key}
 {/if}
