@@ -237,6 +237,37 @@ describe("the report's button and the line under it", () => {
 })
 
 describe("the report's title, badge and words", () => {
+    test("metadata-only remainder offers Continue and does not say nothing is left", () => {
+        const roll = read(0)
+        assert.equal(roll.roll, "done")
+        const shown = done(
+            flow({
+                run: finished({ end: "stopped", imported: 0, updated: 2 }),
+                roll: { ...roll, metadata: batch(5) },
+            }),
+        )
+        assert.equal(shown.next, "continue")
+        assert.equal(shown.after, "Continue updates what is left.")
+        assert.match(shown.detail, /5 existing files left to update\./)
+        assert.doesNotMatch(shown.detail, /Nothing left/)
+    })
+
+    test("a stopped run reports both new files and unfinished metadata", () => {
+        const roll = read(3)
+        assert.equal(roll.roll, "done")
+        const shown = done(
+            flow({
+                run: finished({ end: "stopped" }),
+                roll: { ...roll, metadata: batch(5) },
+            }),
+        )
+        assert.equal(shown.next, "continue")
+        assert.match(
+            shown.detail,
+            /3 left to import\. 5 existing files left to update\./,
+        )
+    })
+
     test("a stop that also lost files carries the trouble badge", () => {
         const shown = done(
             flow({

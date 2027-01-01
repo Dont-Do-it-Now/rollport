@@ -808,14 +808,19 @@ function report(
     free: number,
 ): Extract<Screen, { screen: "done" }> {
     const { imported, updated, trouble, bytes, seconds } = run
-    const left = roll?.roll === "done" ? roll.new.files : null
+    const metadataLeft = roll?.roll === "done" ? roll.metadata.files : 0
+    const left = roll?.roll === "done" ? roll.new.files + metadataLeft : null
     const chosen = source.source === "listed" ? source.chosen : null
     const ready = chosen?.state === "ready"
     // A locked phone answers, but not with its files.
     const unreadable = roll?.roll === "reading" && roll.failed !== null
     // After a run that copied nothing, the Import button says it all.
     const goOn =
-        imported > 0 || updated > 0 ? "Continue imports what is left." : ""
+        imported > 0 || updated > 0
+            ? left !== null && left === metadataLeft && metadataLeft > 0
+                ? "Continue updates what is left."
+                : "Continue imports what is left."
+            : ""
     // A run that did not do all of it goes on once its phone can be read.
     const unfinished = run.end !== "done" || trouble !== null
     const cost = imported > 0 ? `${size(bytes)} in ${elapsed(seconds)}. ` : ""
@@ -927,7 +932,16 @@ function report(
                 ? "Counting what is left…"
                 : ""
             : left
-              ? `${count(left)} left to import.`
+              ? [
+                    left > metadataLeft
+                        ? `${count(left - metadataLeft)} left to import.`
+                        : "",
+                    metadataLeft > 0
+                        ? `${count(metadataLeft)} existing files left to update.`
+                        : "",
+                ]
+                    .filter(Boolean)
+                    .join(" ")
               : "Nothing left to import."
 
     if (run.end === "unplugged") {
