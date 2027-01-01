@@ -168,3 +168,23 @@ export function updateBrowseSelection(
         anchor: checked ? target : null,
     }
 }
+
+export function countOutsideLoaded(
+    selectedPaths: readonly string[],
+    loadedPaths: ReadonlySet<string>,
+): number {
+    let outside = 0
+    for (const path of selectedPaths) if (!loadedPaths.has(path)) outside++
+    return outside
+}
+
+export function keepLoadedSelection(
+    selected: Record<string, boolean>,
+    loadedPaths: ReadonlySet<string>,
+): Record<string, boolean> {
+    return Object.fromEntries(
+        Object.entries(selected).filter(
+            ([path, checked]) => checked === true && loadedPaths.has(path),
+        ),
+    )
+}

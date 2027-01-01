@@ -398,3 +398,31 @@ test("missing anchor falls back to click and unloaded target is a no-op", async 
     assert.equal(missing.selected, range.selected)
     assert.equal(missing.anchor, range.anchor)
 })
+
+test("outside-loaded count follows filter and pagination without changing selection", async () => {
+    const { countOutsideLoaded } = await import("./browse.ts")
+    const selected = ["a", "b", "outside"]
+    assert.equal(countOutsideLoaded(selected, new Set(["a", "d"])), 2)
+    assert.equal(countOutsideLoaded(selected, new Set(["a", "b", "d"])), 1)
+    assert.equal(countOutsideLoaded(selected, new Set(selected)), 0)
+    assert.equal(countOutsideLoaded(selected, new Set()), 3)
+    assert.deepEqual(selected, ["a", "b", "outside"])
+})
+
+test("keep-loaded selection removes hidden paths and false entries while preserving selected order", async () => {
+    const { keepLoadedSelection } = await import("./browse.ts")
+    const selected = { outside: true, b: true, unchecked: false, a: true }
+    const result = keepLoadedSelection(
+        selected,
+        new Set(["a", "b", "unchecked"]),
+    )
+    assert.deepEqual(result, { b: true, a: true })
+    assert.deepEqual(Object.keys(result), ["b", "a"])
+    assert.deepEqual(selected, {
+        outside: true,
+        b: true,
+        unchecked: false,
+        a: true,
+    })
+    assert.deepEqual(keepLoadedSelection(selected, new Set()), {})
+})

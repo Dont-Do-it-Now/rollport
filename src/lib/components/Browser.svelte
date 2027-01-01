@@ -5,6 +5,8 @@
         createBrowseLoader,
         dialogFocusTarget,
         updateBrowseSelection,
+        countOutsideLoaded,
+        keepLoadedSelection,
         type BrowseState,
     } from "$lib/browse"
     import { cubicOut } from "svelte/easing"
@@ -56,6 +58,10 @@
 
     const selectedPaths = $derived(
         Object.keys(selected).filter((path) => selected[path]),
+    )
+    const loadedPaths = $derived(new Set(items.map((item) => item.path)))
+    const outsideSelected = $derived(
+        countOutsideLoaded(selectedPaths, loadedPaths),
     )
     const thumb = (path: string) => convertFileSrc(`${udid}${path}`, "thumb")
 
@@ -145,6 +151,12 @@
 
     function clearSelection() {
         selected = {}
+        selectionAnchor = null
+    }
+
+    function deselectOutsideLoaded() {
+        if (loading || outsideSelected === 0) return
+        selected = keepLoadedSelection(selected, loadedPaths)
         selectionAnchor = null
     }
 
@@ -350,13 +362,35 @@
                 Clear
             </button>
         {/if}
+        {#if outsideSelected > 0 && outsideSelected < selectedPaths.length}
+            <button
+                type="button"
+                onclick={deselectOutsideLoaded}
+                disabled={loading}
+                class="text-xs font-medium text-muted hover:text-ink disabled:opacity-50"
+            >
+                Deselect outside view
+            </button>
+        {/if}
         <span class="text-xs text-muted"
             >Shift-click to select a loaded range.</span
         >
         <div class="ml-auto flex items-center gap-2">
-            <span class="text-xs text-muted tabular-nums">
-                {count(selectedPaths.length)} selected
-            </span>
+            <div
+                aria-live="polite"
+                aria-atomic="true"
+                class="text-xs text-muted tabular-nums"
+            >
+                <span>{count(selectedPaths.length)} selected</span>
+                {#if outsideSelected > 0}
+                    {#if loading}<span>
+                            · view loading; selection retained</span
+                        >
+                    {:else}<span>
+                            · {count(outsideSelected)} outside loaded view</span
+                        >{/if}
+                {/if}
+            </div>
             <Button
                 variant="main"
                 disabled={selectedPaths.length === 0}
