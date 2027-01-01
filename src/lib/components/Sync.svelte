@@ -417,19 +417,8 @@
 
     const still = $derived(prefersReducedMotion.current)
 
-    // Smooth fractional progress for the progress bar so it glides between
-    // 200 ms backend updates instead of stepping 1% at a time.
-    const progressRatio = $derived(
-        flow.run?.run === "copying"
-            ? Math.min(
-                  Math.max(
-                      flow.run.bytes / Math.max(flow.run.totalBytes, 1),
-                      0,
-                  ),
-                  1,
-              )
-            : 0,
-    )
+    // The progress bar and spoken/visible percentage share one model.
+    const progressRatio = $derived(view.screen === "importing" ? view.ratio : 0)
 
     // On the ready screen, the count and the size run to their new values when
     // Options change them. Arriving on the screen shows them at once: a count

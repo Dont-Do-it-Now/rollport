@@ -805,3 +805,67 @@ test("date filter submission leaves the last accepted range in place on rejectio
     assert.equal(flowApi.applyDateRange({ range: "everything" }, apply), null)
     assert.deepEqual(accepted, { range: "everything" })
 })
+
+describe("running progress reflects completed files and metadata work", () => {
+    function copying(
+        done: number,
+        total: number,
+        bytes: number,
+        totalBytes: number,
+        eta: number | null = null,
+    ) {
+        const shown = screen(
+            flow({
+                run: {
+                    run: "copying",
+                    done,
+                    total,
+                    bytes,
+                    totalBytes,
+                    eta,
+                    latest: null,
+                },
+            }),
+        )
+        assert.ok(shown.screen === "importing")
+        return shown
+    }
+
+    test("all bytes arrived but remaining files are still processing", () => {
+        const shown = copying(1, 3, 100, 100, 0)
+        assert.equal(shown.percent, 99)
+        assert.equal(shown.ratio, 0.99)
+        assert.equal(shown.caption, "Finishing files…")
+        assert.equal(shown.left, "2 files left")
+    })
+
+    test("zero-byte items still have meaningful file progress", () => {
+        const shown = copying(1, 4, 0, 0)
+        assert.equal(shown.percent, 25)
+        assert.equal(shown.ratio, 0.25)
+        assert.equal(shown.caption, "Processing files…")
+        assert.equal(shown.left, "3 files left")
+    })
+
+    test("all processed outcomes can finish even if byte counters are incomplete", () => {
+        const shown = copying(4, 4, 20, 100)
+        assert.equal(shown.percent, 100)
+        assert.equal(shown.ratio, 1)
+        assert.equal(shown.caption, "Finishing report…")
+        assert.equal(shown.left, "All files processed")
+    })
+
+    test("normal byte progress retains fractional bar and ETA", () => {
+        const shown = copying(1, 4, 65, 200, 60)
+        assert.equal(shown.percent, 32)
+        assert.equal(shown.ratio, 0.325)
+        assert.equal(shown.caption, duration(60))
+        assert.equal(shown.left, size(135) + " left")
+    })
+
+    test("byte overrun cannot claim completion while a file remains", () => {
+        const shown = copying(1, 2, 125, 100)
+        assert.equal(shown.percent, 99)
+        assert.equal(shown.left, "1 file left")
+    })
+})

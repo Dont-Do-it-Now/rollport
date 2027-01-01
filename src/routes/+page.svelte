@@ -106,7 +106,7 @@
             // Every ten per cent, and nothing else: the time left changes
             // with the minute and would be read out each time.
             case "importing":
-                return `${Math.floor(view.percent / 10) * 10}% imported`
+                return `${Math.floor(view.percent / 10) * 10}% processed`
             // "312 photos and videos, 4.1 GB to import": the big number
             // alone would run into its caption.
             case "ready":

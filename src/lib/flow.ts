@@ -287,6 +287,8 @@ export type Screen =
       }
     | {
           screen: "importing"
+          /// Fractional progress for the bar, from the same facts as percent.
+          ratio: number
           percent: number
           caption: string
           progress: string
@@ -703,14 +705,36 @@ export function screen(flow: Flow): Screen {
     }
 
     if (run?.run === "copying") {
+        const done = Math.min(Math.max(run.done, 0), run.total)
+        const filesLeft = Math.max(run.total - done, 0)
+        const complete = run.total > 0 && filesLeft === 0
+        const bytesLeft = Math.max(run.totalBytes - run.bytes, 0)
+        const hasBytes = run.totalBytes > 0
+        // Bytes can finish streaming before metadata and file bookkeeping
+        // finish. With no byte total, the count is the progress measure.
+        const measured = hasBytes
+            ? run.bytes / run.totalBytes
+            : done / Math.max(run.total, 1)
+        const ratio = complete ? 1 : Math.min(Math.max(measured, 0), 0.99)
         return {
             screen: "importing",
-            percent: Math.floor(
-                (run.bytes / Math.max(run.totalBytes, 1)) * 100,
-            ),
-            caption: run.eta === null ? "Importing…" : duration(run.eta),
-            progress: `${count(run.done)} of ${count(run.total)}`,
-            left: `${size(Math.max(run.totalBytes - run.bytes, 0))} left`,
+            ratio,
+            percent: Math.floor(ratio * 100),
+            caption: complete
+                ? "Finishing report…"
+                : !hasBytes
+                  ? "Processing files…"
+                  : bytesLeft === 0
+                    ? "Finishing files…"
+                    : run.eta === null
+                      ? "Importing…"
+                      : duration(run.eta),
+            progress: `${count(done)} of ${count(run.total)}`,
+            left: complete
+                ? "All files processed"
+                : hasBytes && bytesLeft > 0
+                  ? `${size(bytesLeft)} left`
+                  : `${count(filesLeft)} ${filesLeft === 1 ? "file" : "files"} left`,
         }
     }
 
