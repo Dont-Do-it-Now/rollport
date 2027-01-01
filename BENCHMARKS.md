@@ -22,10 +22,10 @@ Ten warmups followed by 100 alternating old/new calls on the same fixture.
 Wall-clock microseconds, nearest-rank percentiles; every call verified the
 complete expected key set (56 or 1,400 keys).
 
-| Rows | P50 before → after (µs) | P95 before → after (µs) | P99 before → after (µs) |
-|------|------------------------:|------------------------:|------------------------:|
-| 80 | 647 → 434 | 970 → 730 | 1,673 → 1,067 |
-| 2,000 | 115,160 → 4,443 | 131,759 → 5,071 | 143,808 → 6,822 |
+| Rows  | P50 before → after (µs) | P95 before → after (µs) | P99 before → after (µs) |
+| ----- | ----------------------: | ----------------------: | ----------------------: |
+| 80    |               647 → 434 |               970 → 730 |           1,673 → 1,067 |
+| 2,000 |         115,160 → 4,443 |         131,759 → 5,071 |         143,808 → 6,822 |
 
 A separate hot-path benchmark using the exact directory-scan and matching
 functions, without SQLite or layout construction, measured 3,000 rows:
