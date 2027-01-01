@@ -332,12 +332,16 @@ export const TAKES: Record<LegacyTakes, string> = {
 
 export function selectionOf(takes: Takes): MediaSelection {
     if (typeof takes !== "string")
-        return {
-            favoritesOnly: false,
-            includeHidden: true,
-            includeEdited: true,
-            ...takes.selection,
-        }
+        // Older saved selections lack these three fields. Merge defaults
+        // first, preserving any explicit user choices in the saved selection.
+        return Object.assign(
+            {
+                favoritesOnly: false,
+                includeHidden: true,
+                includeEdited: true,
+            },
+            takes.selection,
+        )
 
     const all: MediaSelection = {
         standard: true,

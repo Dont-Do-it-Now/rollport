@@ -6,6 +6,7 @@ import { describe, test } from "node:test"
 import {
     QUIET,
     screen,
+    selectionOf,
     duration,
     elapsed,
     places,
@@ -584,4 +585,31 @@ describe("a folder's path, from whole to shortest", () => {
             "…\\iPhone",
         ])
     })
+})
+
+test("saved media selections fill missing newer options and preserve explicit choices", () => {
+    const full = selectionOf("everything")
+    const { favoritesOnly, includeHidden, includeEdited, ...legacy } = full
+    assert.deepEqual(selectionOf({ selection: legacy as typeof full }), {
+        ...legacy,
+        favoritesOnly: false,
+        includeHidden: true,
+        includeEdited: true,
+    })
+    assert.deepEqual(
+        selectionOf({
+            selection: {
+                ...full,
+                favoritesOnly: true,
+                includeHidden: false,
+                includeEdited: false,
+            },
+        }),
+        {
+            ...full,
+            favoritesOnly: true,
+            includeHidden: false,
+            includeEdited: false,
+        },
+    )
 })
