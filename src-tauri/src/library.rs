@@ -169,22 +169,22 @@ fn target_for(folder: &Path, layout: &str, key: &Key) -> Option<PathBuf> {
     Some(folder.join(render(layout, name, local(when))))
 }
 
-struct LocalFile {
-    stem: String,
-    extension: Option<String>,
-}
+/// Names from the saved layout that are present, including valid collision
+/// suffixes. Index the expected names once, rather than scanning all nearby
+/// files (and allocating a suffix prefix) for each saved database row.
+type LocalNames = HashSet<(String, Option<String>)>;
 
 fn local_files(
     parents: &HashSet<PathBuf>,
-    expected: &HashMap<PathBuf, HashSet<(String, Option<String>)>>,
-) -> Result<HashMap<PathBuf, Vec<LocalFile>>, String> {
+    expected: &HashMap<PathBuf, LocalNames>,
+) -> Result<HashMap<PathBuf, LocalNames>, String> {
     let mut files = HashMap::new();
 
     for parent in parents {
         let entries = match fs::read_dir(parent) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                files.insert(parent.clone(), Vec::new());
+                files.insert(parent.clone(), HashSet::new());
                 continue;
             }
             Err(error) => {
@@ -195,7 +195,7 @@ fn local_files(
             }
         };
 
-        let mut local = Vec::new();
+        let mut local = HashSet::new();
         for entry in entries {
             let entry = entry.doing("cannot inspect destination folder")?;
             let file_name = entry.file_name();
@@ -206,15 +206,25 @@ fn local_files(
                 Some((s, e)) if !s.is_empty() => (s, Some(e)),
                 _ => (name, None),
             };
-            let stem = raw_stem.to_lowercase();
-            let extension = raw_ext.map(str::to_lowercase);
-            let relevant = expected
-                .get(parent)
-                .is_some_and(|targets| expected_file(targets, &stem, &extension));
-            if !relevant {
+            let name = (raw_stem.to_lowercase(), raw_ext.map(str::to_lowercase));
+            let Some(targets) = expected.get(parent) else {
                 continue;
+            };
+            // A numeric suffix belongs to its immediate base name. A name
+            // can also be an exact saved target in its own right, so retain
+            // both matches (the former linear scan did the same).
+            if let Some((base, suffix)) = name.0.rsplit_once('_')
+                && !suffix.is_empty()
+                && suffix.chars().all(|c| c.is_ascii_digit())
+            {
+                let base = (base.to_owned(), name.1.clone());
+                if targets.contains(&base) {
+                    local.insert(base);
+                }
             }
-            local.push(LocalFile { stem, extension });
+            if targets.contains(&name) {
+                local.insert(name);
+            }
         }
         files.insert(parent.clone(), local);
     }
@@ -222,30 +232,7 @@ fn local_files(
     Ok(files)
 }
 
-fn expected_file(
-    targets: &HashSet<(String, Option<String>)>,
-    stem: &str,
-    extension: &Option<String>,
-) -> bool {
-    if targets.contains(&(stem.to_string(), extension.clone())) {
-        return true;
-    }
-
-    let Some((base, suffix)) = stem.rsplit_once('_') else {
-        return false;
-    };
-    suffix.chars().all(|c| c.is_ascii_digit())
-        && targets.contains(&(base.to_string(), extension.clone()))
-}
-
-fn matches_stem(candidate: &str, expected: &str) -> bool {
-    candidate == expected
-        || candidate
-            .strip_prefix(&format!("{expected}_"))
-            .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
-}
-
-fn landed(physical: &HashMap<PathBuf, Vec<LocalFile>>, target: &Path) -> bool {
+fn landed(physical: &HashMap<PathBuf, LocalNames>, target: &Path) -> bool {
     let Some(parent) = target.parent() else {
         return false;
     };
@@ -264,9 +251,7 @@ fn landed(physical: &HashMap<PathBuf, Vec<LocalFile>>, target: &Path) -> bool {
         .and_then(|extension| extension.to_str())
         .map(str::to_lowercase);
 
-    files
-        .iter()
-        .any(|file| matches_stem(&file.stem, &stem) && file.extension == extension)
+    files.contains(&(stem, extension))
 }
 
 /// The files of this camera roll the folder takes and has never taken.
@@ -666,6 +651,44 @@ mod tests {
         let (keys, _) = keys(&dir).unwrap();
         assert!(keys.contains(&key(&file)));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconciliation_indexes_exact_and_numeric_collision_names_without_false_matches() {
+        let dir = folder("indexed-names");
+        let library = Library::create(&dir).unwrap();
+        library
+            .write_settings(&Settings {
+                layout: "{name}".into(),
+                ..Settings::default()
+            })
+            .unwrap();
+        let media = [
+            file("/DCIM/100APPLE/IMG.HEIC"),
+            file("/DCIM/100APPLE/IMG_1.HEIC"),
+            file("/DCIM/100APPLE/NUM.HEIC"),
+            file("/DCIM/100APPLE/EMPTY.HEIC"),
+            file("/DCIM/100APPLE/TEXT.HEIC"),
+            file("/DCIM/100APPLE/EXT.HEIC"),
+            file("/DCIM/100APPLE/MISSING.HEIC"),
+        ];
+        library
+            .record_all(&media.iter().collect::<Vec<_>>())
+            .unwrap();
+        for name in [
+            "img_1.heic",
+            "num_001.HEIC",
+            "empty_.heic",
+            "text_2x.heic",
+            "ext.jpg",
+        ] {
+            std::fs::write(dir.join(name), b"synthetic fixture").unwrap();
+        }
+        let actual = read_folder(&dir).unwrap().keys;
+        let expected = media[..3].iter().map(key).collect::<HashSet<_>>();
+        assert_eq!(actual, expected);
+        drop(library);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
