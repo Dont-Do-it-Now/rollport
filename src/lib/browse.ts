@@ -10,6 +10,7 @@ export type BrowseQuery = {
 export type BrowseState = {
     items: BrowseItem[]
     total: number
+    nextOffset: number
     loading: boolean
     error: boolean
 }
@@ -22,6 +23,7 @@ export function createBrowseLoader(
     let state: BrowseState = {
         items: [],
         total: 0,
+        nextOffset: 0,
         loading: false,
         error: false,
     }
@@ -44,10 +46,16 @@ export function createBrowseLoader(
 
         const request = ++generation
         const current = () => !disposed && request === generation
-        const offset = reset ? 0 : state.items.length
+        const offset = reset ? 0 : state.nextOffset
         update(
             reset
-                ? { items: [], total: 0, loading: true, error: false }
+                ? {
+                      items: [],
+                      total: 0,
+                      nextOffset: 0,
+                      loading: true,
+                      error: false,
+                  }
                 : { loading: true, error: false },
         )
         try {
@@ -57,11 +65,26 @@ export function createBrowseLoader(
                 offset,
                 limit,
             })
-            if (current())
+            if (current()) {
+                if (
+                    page.offset !== offset ||
+                    (!page.items.length && offset < page.total)
+                )
+                    throw new Error("Incomplete browse page")
+                // The library can change between pages. Keep unique path keys,
+                // but advance the backend cursor by the raw page length.
+                const merged = new Map<string, BrowseItem>()
+                for (const item of reset ? [] : state.items)
+                    merged.set(item.path, item)
+                for (const item of page.items) {
+                    if (!merged.has(item.path)) merged.set(item.path, item)
+                }
                 update({
                     total: page.total,
-                    items: reset ? page.items : [...state.items, ...page.items],
+                    nextOffset: offset + page.items.length,
+                    items: [...merged.values()],
                 })
+            }
         } catch {
             if (current()) update({ error: true })
         } finally {

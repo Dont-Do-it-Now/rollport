@@ -27,6 +27,7 @@ function fixture() {
     let state: BrowseState = {
         items: [],
         total: 0,
+        nextOffset: 0,
         loading: false,
         error: false,
     }
@@ -147,4 +148,76 @@ test("a failed current first page reports error; stale failures and disposal do 
     f.reply(2, ["late"])
     await late
     assert.equal(f.state(), before)
+})
+
+test("overlapping pages are unique while continuing the raw offset", async () => {
+    const f = fixture()
+    const first = f.loader.load(true, null, false)
+    f.reply(0, ["a", "b"], 5)
+    await first
+    const second = f.loader.load(false, null, false)
+    f.reply(1, ["b", "c"], 5)
+    await second
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["a", "b", "c"],
+    )
+    assert.equal(f.state().nextOffset, 4)
+    const third = f.loader.load(false, null, false)
+    assert.equal(f.request(2).query.offset, 4)
+    f.reply(2, ["d"], 5)
+    await third
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["a", "b", "c", "d"],
+    )
+    assert.equal(f.state().nextOffset, 5)
+})
+
+test("unexpected empty page retains prior items and cursor for retry", async () => {
+    const f = fixture()
+    const first = f.loader.load(true, null, false)
+    f.reply(0, ["a", "b"], 4)
+    await first
+    const second = f.loader.load(false, null, false)
+    f.reply(1, [], 4)
+    await second
+    assert.equal(f.state().error, true)
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["a", "b"],
+    )
+    const retry = f.loader.load(false, null, false)
+    assert.equal(f.request(2).query.offset, 2)
+    f.reply(2, ["c", "d"], 4)
+    await retry
+    assert.equal(f.state().error, false)
+    assert.equal(f.state().nextOffset, 4)
+})
+
+test("duplicate entries in first page and a wrong response offset are handled safely", async () => {
+    const f = fixture()
+    const first = f.loader.load(true, null, false)
+    f.reply(0, ["a", "a"], 3)
+    await first
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["a"],
+    )
+    assert.equal(f.state().nextOffset, 2)
+    const second = f.loader.load(false, null, false)
+    f.request(1).resolve({
+        items: [item("b")],
+        total: 3,
+        offset: 1,
+        limit: 2,
+        albums: [],
+    })
+    await second
+    assert.equal(f.state().error, true)
+    assert.equal(f.state().nextOffset, 2)
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["a"],
+    )
 })

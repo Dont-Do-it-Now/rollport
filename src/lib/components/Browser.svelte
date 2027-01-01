@@ -38,11 +38,13 @@
     let browse = $state<BrowseState>({
         items: [],
         total: 0,
+        nextOffset: 0,
         loading: false,
         error: false,
     })
     const items = $derived(browse.items)
     const total = $derived(browse.total)
+    const remaining = $derived(Math.max(0, total - browse.nextOffset))
     const loading = $derived(browse.loading)
     let selected = $state<Record<string, boolean>>({})
 
@@ -236,7 +238,7 @@
                 {/each}
             </div>
 
-            {#if items.length < total}
+            {#if remaining > 0}
                 <div class="mt-3 flex justify-center">
                     <Button
                         variant="secondary"
@@ -247,7 +249,7 @@
                             ? "Loading…"
                             : browse.error
                               ? "Could not load more · Try again"
-                              : `Load more (${count(total - items.length)})`}
+                              : `Load more (${count(remaining)})`}
                     </Button>
                 </div>
             {/if}
