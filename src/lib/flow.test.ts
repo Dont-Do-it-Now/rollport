@@ -254,6 +254,77 @@ describe("the report's title, badge and words", () => {
         assert.doesNotMatch(shown.detail, /Nothing left/)
     })
 
+    test("report action continues metadata-only work and identifies updates before any progress", () => {
+        const roll = { ...read(0), metadata: batch(5) } as Roll
+        assert.deepEqual(
+            flowApi.reportAction(
+                finished({ end: "stopped", imported: 0, updated: 2 }),
+                roll,
+            ),
+            { label: "Continue", title: "Update what is left" },
+        )
+        assert.deepEqual(
+            flowApi.reportAction(
+                finished({ end: "stopped", imported: 0, updated: 0 }),
+                roll,
+            ),
+            { label: "Update", title: "Update existing metadata" },
+        )
+        assert.deepEqual(
+            flowApi.reportAction(
+                finished({ end: "stopped", imported: 0, updated: 2 }),
+                null,
+            ),
+            { label: "Continue", title: "Continue what is left" },
+        )
+        assert.deepEqual(flowApi.reportAction(finished(), read(3)), {
+            label: "Continue",
+            title: "Import what is left",
+        })
+        assert.deepEqual(
+            flowApi.reportAction(
+                finished({ end: "stopped", imported: 0 }),
+                read(3),
+            ),
+            { label: "Import", title: "Import again" },
+        )
+    })
+
+    test("interrupted reports retain completed metadata count", () => {
+        const remaining = { ...read(0), metadata: batch(5) } as Roll
+        for (const end of ["stopped", "unplugged"] as const) {
+            const shown = done(
+                flow({
+                    run: finished({ end, imported: 0, updated: 2 }),
+                    roll: remaining,
+                }),
+            )
+            assert.match(
+                shown.detail,
+                /Updated metadata for 2 existing files\./,
+            )
+            assert.match(shown.detail, /5 existing files left to update\./)
+        }
+        const mixed = done(
+            flow({
+                run: finished({ end: "stopped", imported: 3, updated: 1 }),
+                roll: { ...read(4), metadata: batch(2) } as Roll,
+            }),
+        )
+        assert.match(mixed.detail, /Updated metadata for 1 existing file\./)
+        assert.match(
+            mixed.detail,
+            /4 left to import\. 2 existing files left to update\./,
+        )
+        const complete = done(
+            flow({
+                run: finished({ end: "stopped", imported: 0, updated: 2 }),
+                roll: read(0),
+            }),
+        )
+        assert.match(complete.detail, /Nothing left to update\./)
+    })
+
     test("a stopped run reports both new files and unfinished metadata", () => {
         const roll = read(3)
         assert.equal(roll.roll, "done")

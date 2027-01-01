@@ -34,6 +34,7 @@
     import {
         count,
         importSummary,
+        reportAction,
         linux,
         mac,
         places,
@@ -447,11 +448,8 @@
         wasReady = true
     })
 
-    /// The last run copied nothing, so its button starts it again rather than
-    /// going on.
-    const again = $derived(
-        flow.run?.run === "finished" && flow.run.imported === 0,
-    )
+    /// Resume imports and metadata updates with the same facts as the report.
+    const resumeAction = $derived(reportAction(flow.run, flow.roll))
 
     // Nothing about the route can change while files are moving along it.
     const busy = $derived(view.screen === "importing")
@@ -872,7 +870,7 @@
                                     'later'
                                         ? 'opacity-50'
                                         : ''}"
-                                    title={`${again ? "Import again" : "Import what is left"} (${shownEnter})`}
+                                    title={`${resumeAction.title} (${shownEnter})`}
                                     aria-keyshortcuts={enter}
                                 >
                                     <ArrowDownToLine
@@ -880,7 +878,7 @@
                                         strokeWidth={2}
                                         aria-hidden="true"
                                     />
-                                    {again ? "Import" : "Continue"}
+                                    {resumeAction.label}
                                 </Button>
                             {:else if view.next === "rescan"}
                                 <Button

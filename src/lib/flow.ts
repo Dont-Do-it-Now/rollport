@@ -838,6 +838,29 @@ const GO_ON: Record<Need["need"], string> = {
     failed: "Cannot connect to the iPhone. Rollport keeps trying.",
 }
 
+/// The report button follows all processed work, not just newly copied files.
+/// Only name a metadata-only next action when the current count confirms it.
+export function reportAction(run: Run | null, roll: Roll | null) {
+    const processed =
+        run?.run === "finished" && (run.imported > 0 || run.updated > 0)
+    const metadataOnly =
+        roll?.roll === "done" && roll.new.files === 0 && roll.metadata.files > 0
+
+    if (processed)
+        return {
+            label: "Continue",
+            title: metadataOnly
+                ? "Update what is left"
+                : roll?.roll !== "done" && run.updated > 0
+                  ? "Continue what is left"
+                  : "Import what is left",
+        }
+
+    return metadataOnly
+        ? { label: "Update", title: "Update existing metadata" }
+        : { label: "Import", title: "Import again" }
+}
+
 /// What the last run did: a short title, then what happened and what it
 /// cost, then what is left or what went wrong; and the one thing to do next.
 function report(
@@ -863,6 +886,10 @@ function report(
     // A run that did not do all of it goes on once its phone can be read.
     const unfinished = run.end !== "done" || trouble !== null
     const cost = imported > 0 ? `${size(bytes)} in ${elapsed(seconds)}. ` : ""
+    const metadataProgress =
+        updated > 0
+            ? `Updated metadata for ${count(updated)} existing ${updated === 1 ? "file" : "files"}. `
+            : ""
 
     const next: Pick<
         Extract<Screen, { screen: "done" }>,
@@ -981,7 +1008,9 @@ function report(
                 ]
                     .filter(Boolean)
                     .join(" ")
-              : "Nothing left to import."
+              : imported === 0 && updated > 0
+                ? "Nothing left to update."
+                : "Nothing left to import."
 
     if (run.end === "unplugged") {
         return {
@@ -989,7 +1018,7 @@ function report(
                 imported > 0
                     ? `Disconnected after ${count(imported)}`
                     : "iPhone disconnected",
-            detail: (cost + rest).trim(),
+            detail: (cost + metadataProgress + rest).trim(),
             reason: "",
             badge: "unplugged",
             screen: "done",
@@ -1001,7 +1030,7 @@ function report(
         return {
             title:
                 imported > 0 ? `Stopped after ${count(imported)}` : "Stopped",
-            detail: (cost + rest).trim(),
+            detail: (cost + metadataProgress + rest).trim(),
             reason: "",
             badge: trouble ? "trouble" : "stopped",
             screen: "done",
