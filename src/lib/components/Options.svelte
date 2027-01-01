@@ -10,6 +10,7 @@
     import {
         LAYOUTS,
         PRESETS,
+        applyDateRange,
         keyOf,
         selectionOf,
         tell,
@@ -47,7 +48,15 @@
         allowWifi?: boolean
     } = $props()
 
-    const onrange = (range: Range) => tell("set_range", { range })
+    let dateError = $state("")
+
+    function onrange(range: Range) {
+        dateError =
+            applyDateRange(range, (accepted) =>
+                tell("set_range", { range: accepted }),
+            ) ?? ""
+        return !dateError
+    }
 
     /// Rust answers a refused pattern with why, in words to show as they are.
     async function onlayout(layout: string) {
@@ -75,14 +84,16 @@
     }
 
     // Either date on its own is half an answer, so the other one comes along.
-    function edge(which: "from" | "to", value: string) {
-        if (!value) return
-
-        onrange({
+    function edge(which: "from" | "to", field: HTMLInputElement) {
+        const accepted = onrange({
             range: "between",
-            from: which === "from" ? value : from,
-            to: which === "to" ? value : to,
+            from: which === "from" ? field.value : from,
+            to: which === "to" ? field.value : to,
         })
+
+        // Native min/max date constraints do not stop change events. Keep
+        // showing the last accepted value when a manually typed day is invalid.
+        if (!accepted) field.value = which === "from" ? from : to
     }
 
     /// A day this many days back, as the calendar here reads it. toISOString()
@@ -346,8 +357,7 @@
                     value={from}
                     max={to}
                     aria-label="First day"
-                    onchange={(event) =>
-                        edge("from", event.currentTarget.value)}
+                    onchange={(event) => edge("from", event.currentTarget)}
                     class="{input} flex-1"
                 />
                 <span class="shrink-0 text-muted">to</span>
@@ -356,10 +366,15 @@
                     value={to}
                     min={from}
                     aria-label="Last day"
-                    onchange={(event) => edge("to", event.currentTarget.value)}
+                    onchange={(event) => edge("to", event.currentTarget)}
                     class="{input} flex-1"
                 />
             </div>
+            {#if dateError}
+                <p role="alert" class="px-4 pb-3 text-xs text-tomato-11">
+                    {dateError} The previous date range is unchanged.
+                </p>
+            {/if}
         {/if}
     </div>
 

@@ -492,19 +492,54 @@ export function since(seconds: number) {
     })
 }
 
+/// Parse a Gregorian calendar day without letting Date roll an invalid day
+/// into the following month or a timezone shift the chosen date.
+function calendarDay(value: string): Date | null {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000"))
+        return null
+    const day = new Date(`${value}T00:00:00Z`)
+    return Number.isFinite(day.getTime()) &&
+        day.toISOString().slice(0, 10) === value
+        ? day
+        : null
+}
+
+export function dateRangeProblem(from: string, to: string): string | null {
+    if (!calendarDay(from) || !calendarDay(to))
+        return "Choose valid first and last dates."
+    return from > to ? "The first day must be on or before the last day." : null
+}
+
+/// Keep an invalid manual edit from reaching the import filter.
+export function applyDateRange(
+    range: Range,
+    accept: (range: Range) => void,
+): string | null {
+    const problem =
+        range.range === "between"
+            ? dateRangeProblem(range.from, range.to)
+            : null
+    if (problem) return problem
+    accept(range)
+    return null
+}
+
 /// Two days as one phrase. Intl knows how a range is said here — "4–11 Sep"
 /// in one place, "Sep 4 – 11" in another — and doing it by hand produced
 /// "4–September 11".
 export function span(from: string, to: string) {
-    const start = new Date(`${from}T00:00:00`)
-    const end = new Date(`${to}T00:00:00`)
+    const start = calendarDay(from)
+    const end = calendarDay(to)
+    if (!start || !end || start > end) return "Invalid date range"
     const thisYear = new Date().getFullYear()
 
     // The year only when it is not this one; it says nothing every other day.
     const shape: Intl.DateTimeFormatOptions = {
         day: "numeric",
         month: "short",
-        ...(start.getFullYear() === thisYear && end.getFullYear() === thisYear
+        timeZone: "UTC",
+        ...(start.getUTCFullYear() === thisYear &&
+        end.getUTCFullYear() === thisYear
             ? {}
             : { year: "numeric" }),
     }

@@ -654,3 +654,83 @@ test("shareable summary distinguishes interrupted outcomes", () => {
         assert.match(flowApi.importSummary(run), new RegExp("Outcome: " + end))
     }
 })
+
+describe("fixed date ranges reject invalid or reversed days without changing the filter", () => {
+    test("reversed range is not presented as a valid label in Options and footer", () => {
+        assert.equal(
+            flowApi.span("2026-12-31", "2026-12-01"),
+            "Invalid date range",
+        )
+        assert.equal(
+            flowApi.summary(
+                { range: "between", from: "2026-12-31", to: "2026-12-01" },
+                "everything",
+            ),
+            "Invalid date range, all media",
+        )
+    })
+
+    test("invalid calendar dates do not normalize silently to another day", () => {
+        for (const date of [
+            "",
+            "2026-02-30",
+            "2026-13-01",
+            "2026-2-01",
+            "2025-02-29",
+        ]) {
+            assert.equal(flowApi.span(date, "2026-12-01"), "Invalid date range")
+        }
+    })
+
+    test("valid leap day and equal endpoints remain valid", () => {
+        assert.equal(flowApi.dateRangeProblem("2024-02-29", "2024-02-29"), null)
+        assert.equal(flowApi.dateRangeProblem("2026-12-01", "2026-12-01"), null)
+        assert.equal(flowApi.dateRangeProblem("2026-12-01", "2026-12-31"), null)
+        assert.notEqual(
+            flowApi.span("2024-02-29", "2024-02-29"),
+            "Invalid date range",
+        )
+    })
+
+    test("invalid and reversed endpoints receive a clear corrective message", () => {
+        assert.equal(
+            flowApi.dateRangeProblem("2026-02-30", "2026-12-01"),
+            "Choose valid first and last dates.",
+        )
+        assert.equal(
+            flowApi.dateRangeProblem("2026-12-31", "2026-12-01"),
+            "The first day must be on or before the last day.",
+        )
+    })
+})
+
+test("date filter submission leaves the last accepted range in place on rejection", () => {
+    let accepted: flowApi.Range = {
+        range: "between",
+        from: "2026-12-01",
+        to: "2026-12-31",
+    }
+    const apply = (next: flowApi.Range) => {
+        accepted = next
+    }
+    for (const next of [
+        { range: "between", from: "2027-01-01", to: "2026-12-31" },
+        { range: "between", from: "", to: "2026-12-31" },
+    ] as const) {
+        assert.ok(flowApi.applyDateRange(next, apply))
+        assert.deepEqual(accepted, {
+            range: "between",
+            from: "2026-12-01",
+            to: "2026-12-31",
+        })
+    }
+    const next = {
+        range: "between",
+        from: "2026-12-15",
+        to: "2026-12-31",
+    } as const
+    assert.equal(flowApi.applyDateRange(next, apply), null)
+    assert.deepEqual(accepted, next)
+    assert.equal(flowApi.applyDateRange({ range: "everything" }, apply), null)
+    assert.deepEqual(accepted, { range: "everything" })
+})
