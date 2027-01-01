@@ -232,3 +232,32 @@ test("modal focus cycles at first/last and recovers from outside focus", async (
     assert.equal(dialogFocusTarget(0, 1, false), 0)
     assert.equal(dialogFocusTarget(0, 0, false), null)
 })
+
+test("later overlapping page refreshes item metadata without changing path order", async () => {
+    const f = fixture()
+    const first = f.loader.load(true, null, false)
+    f.reply(0, ["a", "b"], 4)
+    await first
+    const next = f.loader.load(false, null, false)
+    f.request(1).resolve({
+        items: [
+            { ...item("b"), favorite: true, size: 99, mtime: 7 },
+            item("c"),
+        ],
+        total: 4,
+        offset: 2,
+        limit: 2,
+        albums: [],
+    })
+    await next
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["a", "b", "c"],
+    )
+    const refreshed = f.state().items[1]
+    assert.ok(refreshed)
+    assert.equal(refreshed.favorite, true)
+    assert.equal(refreshed.size, 99)
+    assert.equal(refreshed.mtime, 7)
+    assert.equal(f.state().nextOffset, 4)
+})

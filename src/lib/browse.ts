@@ -77,7 +77,8 @@ export function createBrowseLoader(
                 for (const item of reset ? [] : state.items)
                     merged.set(item.path, item)
                 for (const item of page.items) {
-                    if (!merged.has(item.path)) merged.set(item.path, item)
+                    // A repeated path carries newer metadata; Map preserves its first position.
+                    merged.set(item.path, item)
                 }
                 update({
                     total: page.total,
