@@ -4,6 +4,7 @@
     import {
         createBrowseLoader,
         dialogFocusTarget,
+        updateBrowseSelection,
         type BrowseState,
     } from "$lib/browse"
     import { cubicOut } from "svelte/easing"
@@ -51,6 +52,7 @@
     const remaining = $derived(Math.max(0, total - browse.nextOffset))
     const loading = $derived(browse.loading)
     let selected = $state<Record<string, boolean>>({})
+    let selectionAnchor = $state<string | null>(null)
 
     const selectedPaths = $derived(
         Object.keys(selected).filter((path) => selected[path]),
@@ -105,8 +107,10 @@
         }
     }
 
-    const load = (reset: boolean) =>
-        loader.load(reset, activeAlbum, favoritesOnly)
+    const load = (reset: boolean) => {
+        if (reset) selectionAnchor = null
+        return loader.load(reset, activeAlbum, favoritesOnly)
+    }
 
     $effect(() => {
         void activeAlbum
@@ -114,18 +118,34 @@
         void load(true)
     })
 
-    function toggle(path: string) {
-        selected = { ...selected, [path]: !selected[path] }
+    function toggle(path: string, extend = false) {
+        const result = updateBrowseSelection(
+            selected,
+            items,
+            selectionAnchor,
+            path,
+            extend,
+        )
+        selected = result.selected
+        selectionAnchor = result.anchor
     }
 
     function selectLoaded() {
         const next: Record<string, boolean> = { ...selected }
-        for (const item of items) next[item.path] = true
+        for (const item of items)
+            Object.defineProperty(next, item.path, {
+                value: true,
+                writable: true,
+                configurable: true,
+                enumerable: true,
+            })
         selected = next
+        selectionAnchor = null
     }
 
     function clearSelection() {
         selected = {}
+        selectionAnchor = null
     }
 
     function importSelected() {
@@ -243,7 +263,7 @@
                     <button
                         type="button"
                         aria-pressed={checked}
-                        onclick={() => toggle(item.path)}
+                        onclick={(event) => toggle(item.path, event.shiftKey)}
                         title={`${item.name} · ${size(item.size)}`}
                         class="group relative aspect-square overflow-hidden rounded-lg border bg-subtle transition-all {checked
                             ? 'border-ink ring-2 ring-ink/30'
@@ -310,7 +330,9 @@
         {/if}
     </div>
 
-    <div class="flex items-center gap-2 border-t border-line px-4 py-3">
+    <div
+        class="flex flex-wrap items-center gap-2 border-t border-line px-4 py-3"
+    >
         <button
             type="button"
             onclick={selectLoaded}
@@ -328,6 +350,9 @@
                 Clear
             </button>
         {/if}
+        <span class="text-xs text-muted"
+            >Shift-click to select a loaded range.</span
+        >
         <div class="ml-auto flex items-center gap-2">
             <span class="text-xs text-muted tabular-nums">
                 {count(selectedPaths.length)} selected

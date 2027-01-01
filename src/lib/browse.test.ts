@@ -323,3 +323,78 @@ test("append pages do not rebuild the index of all previous paths", async () => 
         Map.prototype.set = original
     }
 })
+
+test("Shift selection keeps loaded range anchor and unrelated selections", async () => {
+    const { updateBrowseSelection } = await import("./browse.ts")
+    const loaded = ["a", "b", "c", "d"].map(item)
+    const original = { outside: true }
+    let state = updateBrowseSelection(original, loaded, null, "b", false)
+    assert.deepEqual(state, {
+        selected: { outside: true, b: true },
+        anchor: "b",
+    })
+    state = updateBrowseSelection(
+        state.selected,
+        loaded,
+        state.anchor,
+        "d",
+        true,
+    )
+    assert.deepEqual(state.selected, {
+        outside: true,
+        b: true,
+        c: true,
+        d: true,
+    })
+    state = updateBrowseSelection(
+        state.selected,
+        loaded,
+        state.anchor,
+        "a",
+        true,
+    )
+    assert.deepEqual(state.selected, {
+        outside: true,
+        b: true,
+        c: true,
+        d: true,
+        a: true,
+    })
+    assert.equal(state.anchor, "b")
+    assert.deepEqual(original, { outside: true })
+    state = updateBrowseSelection(
+        state.selected,
+        loaded,
+        state.anchor,
+        "b",
+        false,
+    )
+    assert.equal(state.selected["b"], false)
+    assert.equal(state.anchor, null)
+})
+
+test("missing anchor falls back to click and unloaded target is a no-op", async () => {
+    const { updateBrowseSelection } = await import("./browse.ts")
+    const loaded = ["a", "__proto__", "c"].map(item)
+    const result = updateBrowseSelection({}, loaded, "gone", "a", true)
+    assert.deepEqual(result, { selected: { a: true }, anchor: "a" })
+    const range = updateBrowseSelection(
+        result.selected,
+        loaded,
+        result.anchor,
+        "c",
+        true,
+    )
+    assert.equal(Object.hasOwn(range.selected, "__proto__"), true)
+    assert.equal(range.selected["__proto__"], true)
+    assert.equal(Object.getPrototypeOf(range.selected), Object.prototype)
+    const missing = updateBrowseSelection(
+        range.selected,
+        loaded,
+        range.anchor,
+        "not-loaded",
+        true,
+    )
+    assert.equal(missing.selected, range.selected)
+    assert.equal(missing.anchor, range.anchor)
+})

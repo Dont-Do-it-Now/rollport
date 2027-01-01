@@ -127,3 +127,44 @@ export function dialogFocusTarget(
     if (!reverse && activeIndex === count - 1) return 0
     return null
 }
+
+// Loaded-item range selection as independently compared with Immich's timeline.
+// https://github.com/immich-app/immich/blob/9fb8ce76f51f86d7d84e876dc7628e8fc3f00278/web/src/lib/components/timeline/Timeline.svelte
+// Only currently loaded rows participate; never fetch or select invisible media.
+export function updateBrowseSelection(
+    selected: Record<string, boolean>,
+    loaded: readonly Pick<BrowseItem, "path">[],
+    anchor: string | null,
+    target: string,
+    extend: boolean,
+): { selected: Record<string, boolean>; anchor: string | null } {
+    const targetIndex = loaded.findIndex((item) => item.path === target)
+    if (targetIndex < 0) return { selected, anchor }
+    const start =
+        extend && anchor !== null
+            ? loaded.findIndex((item) => item.path === anchor)
+            : -1
+    if (start >= 0) {
+        const next = { ...selected }
+        for (
+            let i = Math.min(start, targetIndex);
+            i <= Math.max(start, targetIndex);
+            i++
+        ) {
+            const item = loaded[i]
+            if (item)
+                Object.defineProperty(next, item.path, {
+                    value: true,
+                    writable: true,
+                    configurable: true,
+                    enumerable: true,
+                })
+        }
+        return { selected: next, anchor }
+    }
+    const checked = selected[target] !== true
+    return {
+        selected: { ...selected, [target]: checked },
+        anchor: checked ? target : null,
+    }
+}
