@@ -94,6 +94,8 @@ function demo() {
             screenshots: 0,
             videos: 190,
             slowMotion: 0,
+            favorites: 0,
+            hidden: 0,
         },
         newest: ["sunset", "lake", "city"].map(photo),
     }
@@ -106,6 +108,8 @@ function demo() {
         screenshots: false,
         slowMotion: false,
         portraitOriginal: false,
+        favorites: false,
+        hidden: false,
     } as const
     const METADATA = {
         location: "fillMissing",
@@ -184,6 +188,7 @@ function demo() {
             naming: "2026-09-02_15-04-11_IMG_0001.HEIC",
             takes: "everything",
             metadata: METADATA,
+            exportFormat: "original",
         },
         roll: {
             roll: "done",
@@ -193,9 +198,12 @@ function demo() {
             kinds: ALL.kinds,
             newKinds: ALL.kinds,
             support: SUPPORT,
+            albums: [],
+            selectedAlbum: null,
         },
         run: null,
         range: { range: "everything" },
+        allowWifi: false,
     }
 
     // The stills that start somewhere other than ready.
@@ -267,6 +275,8 @@ function demo() {
                 kinds: ALL.kinds,
                 newKinds: left(batch, imported).kinds,
                 support: SUPPORT,
+                albums: [],
+                selectedAlbum: null,
             },
             run: {
                 run: "finished",
@@ -373,6 +383,8 @@ function demo() {
                     kinds: ALL.kinds,
                     newKinds: current().kinds,
                     support: SUPPORT,
+                    albums: [],
+                    selectedAlbum: null,
                 },
             })
         })
