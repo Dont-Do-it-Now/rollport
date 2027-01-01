@@ -27,6 +27,7 @@ export function createBrowseLoader(
         loading: false,
         error: false,
     }
+    const indexByPath = new Map<string, number>()
     const update = (change: Partial<BrowseState>) => {
         state = { ...state, ...change }
         publish(state)
@@ -47,6 +48,7 @@ export function createBrowseLoader(
         const request = ++generation
         const current = () => !disposed && request === generation
         const offset = reset ? 0 : state.nextOffset
+        if (reset) indexByPath.clear()
         update(
             reset
                 ? {
@@ -73,17 +75,25 @@ export function createBrowseLoader(
                     throw new Error("Incomplete browse page")
                 // The library can change between pages. Keep unique path keys,
                 // but advance the backend cursor by the raw page length.
-                const merged = new Map<string, BrowseItem>()
-                for (const item of reset ? [] : state.items)
-                    merged.set(item.path, item)
+                const merged = state.items.slice()
+                // Stage new indices until the entire page is processed. A malformed
+                // later item must not corrupt the index for a retry.
+                const newIndices = new Map<string, number>()
                 for (const item of page.items) {
-                    // A repeated path carries newer metadata; Map preserves its first position.
-                    merged.set(item.path, item)
+                    const known =
+                        indexByPath.get(item.path) ?? newIndices.get(item.path)
+                    if (known !== undefined) merged[known] = item
+                    else {
+                        newIndices.set(item.path, merged.length)
+                        merged.push(item)
+                    }
                 }
+                for (const [path, index] of newIndices)
+                    indexByPath.set(path, index)
                 update({
                     total: page.total,
                     nextOffset: offset + page.items.length,
-                    items: [...merged.values()],
+                    items: merged,
                 })
             }
         } catch {
@@ -98,6 +108,7 @@ export function createBrowseLoader(
         dispose() {
             disposed = true
             generation++
+            indexByPath.clear()
         },
     }
 }

@@ -261,3 +261,65 @@ test("later overlapping page refreshes item metadata without changing path order
     assert.equal(refreshed.mtime, 7)
     assert.equal(f.state().nextOffset, 4)
 })
+
+test("malformed later page does not leave stale path indices after retry or reset", async () => {
+    const f = fixture()
+    const first = f.loader.load(true, null, false)
+    f.reply(0, ["a", "b"], 4)
+    await first
+    const next = f.loader.load(false, null, false)
+    f.request(1).resolve({
+        items: [item("c"), null as unknown as BrowseItem],
+        total: 4,
+        offset: 2,
+        limit: 2,
+        albums: [],
+    })
+    await next
+    assert.equal(f.state().error, true)
+    assert.equal(f.state().nextOffset, 2)
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["a", "b"],
+    )
+    const retry = f.loader.load(false, null, false)
+    f.reply(2, ["c", "d"], 4)
+    await retry
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["a", "b", "c", "d"],
+    )
+    const reset = f.loader.load(true, 1, false)
+    f.reply(3, ["d", "c"], 2)
+    await reset
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["d", "c"],
+    )
+})
+
+test("append pages do not rebuild the index of all previous paths", async () => {
+    const f = fixture()
+    let writes = 0
+    const original = Map.prototype.set
+    Map.prototype.set = function (key, value) {
+        if (typeof key === "string" && key.startsWith("synthetic-path-"))
+            writes++
+        return original.call(this, key, value)
+    }
+    try {
+        for (let p = 0; p < 20; p++) {
+            const pending = f.loader.load(p === 0, null, false)
+            f.reply(
+                p,
+                ["synthetic-path-" + p * 2, "synthetic-path-" + (p * 2 + 1)],
+                40,
+            )
+            await pending
+        }
+        assert.equal(f.state().items.length, 40)
+        assert.ok(writes <= 80, `index wrote ${writes} entries for 40 paths`)
+    } finally {
+        Map.prototype.set = original
+    }
+})
