@@ -53,6 +53,7 @@
 - 언제든 중지하고 나중에 계속할 수 있으며, 가져오는 중 연결이 끊겨도 데이터 손실 없음
 - iPhone별 폴더를 기억하며, 창에 폴더를 끌어다 놓아 전환 가능
 - 가져오기 실패를 표시하고 예기치 않은 종료 정보를 다음 실행에 기록
+- 가져오기 완료 후 파일명·경로·기기 식별자를 제외한 건수·용량·시간·결과 요약을 복사
 - 키보드: <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>Enter</kbd> 가져오기, <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>.</kbd> 중지,
   <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>+</kbd>/<kbd>−</kbd>/<kbd>0</kbd> 확대/축소, <kbd>⌘</kbd><kbd>?</kbd> 또는 <kbd>F1</kbd> 도움말 열기
 - Windows, macOS, Linux 지원

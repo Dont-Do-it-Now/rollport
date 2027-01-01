@@ -7,6 +7,7 @@
     import ArrowDownToLine from "@lucide/svelte/icons/arrow-down-to-line"
     import ArrowLeft from "@lucide/svelte/icons/arrow-left"
     import ArrowRight from "@lucide/svelte/icons/arrow-right"
+    import ClipboardList from "@lucide/svelte/icons/clipboard-list"
     import Check from "@lucide/svelte/icons/check"
     import ChevronDown from "@lucide/svelte/icons/chevron-down"
     import FolderIcon from "@lucide/svelte/icons/folder"
@@ -32,6 +33,7 @@
     import SendToPhone from "$lib/components/SendToPhone.svelte"
     import {
         count,
+        importSummary,
         linux,
         mac,
         places,
@@ -164,6 +166,30 @@
         tell("start_import")
     }
 
+    let summaryDialog: HTMLDialogElement
+    let summaryField: HTMLTextAreaElement
+    let sharedSummary = $state("")
+    let shareNotice = $state("")
+
+    function showImportSummary() {
+        if (flow.run?.run !== "finished") return
+        sharedSummary = importSummary(flow.run)
+        shareNotice = ""
+        summaryDialog.showModal()
+    }
+
+    async function copyImportSummary() {
+        try {
+            await navigator.clipboard.writeText(sharedSummary)
+            shareNotice = "Summary copied."
+        } catch {
+            summaryField.focus()
+            summaryField.select()
+            shareNotice =
+                "Text selected. Copy it using your usual keyboard shortcut."
+        }
+    }
+
     let continueNotice = $state("")
     let continueNoticeTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -183,6 +209,7 @@
     }
 
     function shortcut(event: KeyboardEvent) {
+        if (summaryDialog?.open) return
         // An open menu takes Esc first and marks it handled; it closes alone.
         if (event.key === "Escape" && !event.defaultPrevented) {
             options = false
@@ -947,6 +974,32 @@
     </Button>
 {/snippet}
 
+<dialog
+    bind:this={summaryDialog}
+    aria-label="Import summary"
+    class="m-auto w-[min(90vw,24rem)] rounded-xl bg-canvas p-4 text-ink shadow-xl backdrop:bg-black/40"
+>
+    <h2 class="text-base font-semibold">Import summary</h2>
+    <p class="mt-2 text-sm text-muted">
+        No file names, device identifiers or paths are included.
+    </p>
+    <textarea
+        bind:this={summaryField}
+        value={sharedSummary}
+        readonly
+        aria-label="Shareable import summary"
+        rows={7}
+        class="my-3 w-full resize-none rounded-md bg-element p-2 text-sm"
+    ></textarea>
+    <p role="status" class="text-sm text-muted">{shareNotice}</p>
+    <div class="mt-3 flex gap-2">
+        <Button variant="main" onclick={copyImportSummary}>Copy summary</Button>
+        <Button variant="secondary" onclick={() => summaryDialog.close()}
+            >Close</Button
+        >
+    </div>
+</dialog>
+
 <svelte:window onkeydown={shortcut} />
 
 <!-- pl-7 matches the help button and its gap on the right, so a centred
@@ -959,9 +1012,16 @@
             PC → iPhone direct AFC transfer
         </span>
     {:else if view.screen === "done"}
-        <span
-            class="flex grow items-center justify-center gap-2 pl-7 text-center"
+        <button
+            type="button"
+            class="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink hover:bg-element"
+            onclick={showImportSummary}
+            title="Share import summary"
+            aria-label="Share import summary"
         >
+            <ClipboardList size={14} aria-hidden="true" />
+        </button>
+        <span class="flex grow items-center justify-center gap-2 text-center">
             {#if view.reading}
                 <!-- The prompts' spinner: the phone is being read. -->
                 <LoaderCircle

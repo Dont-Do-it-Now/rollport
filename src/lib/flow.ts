@@ -1044,3 +1044,17 @@ function kinds(batch: Batch) {
         .filter(Boolean)
         .join(", ")
 }
+
+/// A shareable snapshot of one finished import, not a dump of the device
+/// state. Raw exception text, filenames, paths and identifiers stay local.
+export function importSummary(run: Report): string {
+    return [
+        "Rollport import summary",
+        `Outcome: ${run.end === "done" && run.trouble ? "done with errors" : run.end}`,
+        `Imported: ${run.imported}`,
+        `Metadata updated: ${run.updated}`,
+        `Failed items: ${run.trouble?.failed ?? 0}`,
+        `Fetched bytes: ${run.bytes}`,
+        `Elapsed seconds: ${run.seconds}`,
+    ].join("\n")
+}

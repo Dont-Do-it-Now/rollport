@@ -1,6 +1,7 @@
 // What the window shows, from the facts: every screen and the one button after
 // a run. Run with `pnpm test`. Most of these need a cable pulled at the right
 // moment to see by hand.
+import * as flowApi from "./flow.ts"
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 import {
@@ -612,4 +613,44 @@ test("saved media selections fill missing newer options and preserve explicit ch
             includeEdited: false,
         },
     )
+})
+
+test("shareable import summary reports outcomes without identifiers or paths", () => {
+    const run = finished({
+        end: "failed",
+        reason: "/private/folder/photo.jpg",
+        trouble: {
+            failed: 2,
+            name: "IMG_SECRET.JPG",
+            reason: "private detail",
+        },
+        newest: ["/DCIM/IMG_SECRET.JPG"],
+    })
+    assert.ok(run?.run === "finished")
+    assert.equal(typeof flowApi.importSummary, "function")
+    const summary = flowApi.importSummary(run)
+    assert.equal(
+        summary,
+        "Rollport import summary\nOutcome: failed\nImported: 140\nMetadata updated: 0\nFailed items: 2\nFetched bytes: 998000000\nElapsed seconds: 94",
+    )
+    assert.ok(!summary.includes("private"))
+    assert.ok(!summary.includes(phone.udid))
+    assert.ok(!summary.includes("IMG_SECRET"))
+})
+
+test("shareable summary reports completed run with failed items distinctly", () => {
+    const run = finished({
+        trouble: { failed: 1, name: "secret", reason: "secret" },
+    })
+    assert.ok(run?.run === "finished")
+    assert.match(flowApi.importSummary(run), /Outcome: done with errors/)
+    assert.match(flowApi.importSummary(run), /Failed items: 1/)
+})
+
+test("shareable summary distinguishes interrupted outcomes", () => {
+    for (const end of ["stopped", "full", "unplugged"] as const) {
+        const run = finished({ end })
+        assert.ok(run?.run === "finished")
+        assert.match(flowApi.importSummary(run), new RegExp("Outcome: " + end))
+    }
 })
