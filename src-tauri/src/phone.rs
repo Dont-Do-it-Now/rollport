@@ -172,9 +172,10 @@ fn thumb_cache() -> &'static Mutex<ThumbCache> {
     CACHE.get_or_init(|| Mutex::new(ThumbCache::default()))
 }
 
-fn thumb_client_slot(udid: &str) -> Arc<tokio::sync::Mutex<Option<AfcClient>>> {
-    static CLIENTS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<AfcClient>>>>>> =
-        OnceLock::new();
+type ThumbClientSlot = Arc<tokio::sync::Mutex<Option<AfcClient>>>;
+
+fn thumb_client_slot(udid: &str) -> ThumbClientSlot {
+    static CLIENTS: OnceLock<Mutex<HashMap<String, ThumbClientSlot>>> = OnceLock::new();
     let map = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
     map.lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -400,40 +401,45 @@ pub async fn thumbnail(udid: &str, path: &str) -> Result<Vec<u8>, String> {
             },
         };
 
-        let mut file = match within_timeout(
+        // The descriptor borrows the client until it is explicitly closed.
+        // Finish the whole exchange before resetting the connection slot.
+        let transfer = match within_timeout(
             CONNECT_PATIENCE,
             "no thumbnail",
             afc.open(&place, AfcFopenMode::RdOnly),
         )
         .await
         {
-            Ok(file) => file,
+            Ok(mut file) => {
+                let read = within("cannot read the thumbnail", file.read_entire()).await;
+                // idevice asserts when an open file is dropped without being closed:
+                // a panic in a dev build, a leaked descriptor in the one we ship.
+                let closed =
+                    within_timeout(CLOSE_PATIENCE, "cannot close the thumbnail", file.close())
+                        .await;
+                match (read, closed) {
+                    (Ok(jpeg), Ok(())) => Ok(jpeg),
+                    (Err(err), _) | (Ok(_), Err(err)) => Err(err),
+                }
+            }
             Err(err) => {
                 // Missing thumbnail on a healthy connection should not force a reconnect.
                 if !is_connection_error(&err) {
                     return Err(err);
                 }
-                last_error = err;
-                *guard = None;
-                continue;
+                Err(err)
             }
         };
 
-        let read = within("cannot read the thumbnail", file.read_entire()).await;
-        // idevice asserts when an open file is dropped without being closed: a
-        // panic in a dev build, a leaked descriptor in the one we ship.
-        let closed =
-            within_timeout(CLOSE_PATIENCE, "cannot close the thumbnail", file.close()).await;
-
-        match (read, closed) {
-            (Ok(jpeg), Ok(())) => {
+        match transfer {
+            Ok(jpeg) => {
                 thumb_cache()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(cache_key, jpeg.clone());
                 return Ok(jpeg);
             }
-            (Err(err), _) | (Ok(_), Err(err)) => {
+            Err(err) => {
                 last_error = err;
                 *guard = None;
                 if attempt == 0 {
@@ -527,7 +533,7 @@ pub async fn walk_with_albums(
         album.count = album_paths.get(&album.id).map_or(0, HashSet::len);
     }
     albums.retain(|album| album.count > 0);
-    albums.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    albums.sort_by_key(|a| a.name.to_lowercase());
 
     Ok(WalkResult {
         media,
@@ -1335,9 +1341,7 @@ const DRIFT: f64 = 0.1;
 /// run began: the standing quote, or a new one from `fresh` when there is
 /// none yet or the standing one has drifted.
 fn requote(quote: Option<(f64, f64)>, fresh: Option<f64>, now: f64) -> Option<(f64, f64)> {
-    let Some(fresh) = fresh.filter(|_| now >= WARM_UP) else {
-        return None;
-    };
+    let fresh = fresh.filter(|_| now >= WARM_UP)?;
 
     match quote {
         Some((left, at)) => {
@@ -1409,15 +1413,17 @@ impl RoomCache {
     }
 }
 
+type DirCandidates = HashMap<(String, Option<String>), Vec<PathBuf>>;
+
 #[derive(Default)]
 struct DirIndex {
-    dirs: HashMap<PathBuf, HashMap<(String, Option<String>), Vec<PathBuf>>>,
+    dirs: HashMap<PathBuf, DirCandidates>,
 }
 
 impl DirIndex {
     fn candidates(&mut self, parent: &Path, stem: &str, extension: Option<&str>) -> Vec<PathBuf> {
         let entry = self.dirs.entry(parent.to_path_buf()).or_insert_with(|| {
-            let mut map: HashMap<(String, Option<String>), Vec<PathBuf>> = HashMap::new();
+            let mut map = DirCandidates::new();
             let Ok(entries) = fs::read_dir(parent) else {
                 return map;
             };
@@ -1773,12 +1779,16 @@ fn push_number<T: std::fmt::Display>(args: &mut Vec<String>, tag: &str, value: O
     }
 }
 
+pub struct CopyFiles {
+    pub media: Vec<Media>,
+    pub metadata: Vec<Media>,
+}
+
 pub async fn copy_all(
     app: &AppHandle,
     udid: &str,
     destination: &Path,
-    media: Vec<Media>,
-    metadata: Vec<Media>,
+    files: CopyFiles,
     album_names: HashMap<String, String>,
     settings: Settings,
     cancel: &Arc<AtomicBool>,
@@ -1787,9 +1797,11 @@ pub async fn copy_all(
     // workers each decide it for themselves, and before rollport-library.db is made: a
     // first run that cannot reach the phone writes nothing into the folder.
     let mut first = Some(files_of(udid).await?);
+    let CopyFiles { media, metadata } = files;
 
     // Opening rollport-library.db is blocking work, kept off the async workers.
     let metadata_settings = settings.metadata;
+    let export_format = settings.export_format;
     let metadata_count = metadata.len();
     let opened = tokio::task::spawn_blocking({
         let destination = destination.to_path_buf();
@@ -1825,7 +1837,6 @@ pub async fn copy_all(
     let library = Arc::new(Mutex::new(library));
     let album_names = Arc::new(album_names);
     let is_network = on_network(destination);
-    let export_format = settings.export_format;
     let convert_heic = export_format != ExportFormat::Original;
     let mut all_media = metadata;
     all_media.extend(media);
@@ -3586,8 +3597,10 @@ mod tests {
         // A fresh one well away from it replaces it.
         assert_eq!(requote(first, Some(150.0), 10.0), Some((150.0, 10.0)));
 
-        // No rate to judge by leaves the quote as it was.
-        assert_eq!(requote(first, None, 20.0), first);
+        // A low or unreliable rate must hide the ETA, not count a stale one to zero.
+        assert_eq!(requote(first, None, 20.0), None);
+        // Once a usable rate returns, it can be quoted immediately.
+        assert_eq!(requote(None, Some(80.0), 21.0), Some((80.0, 21.0)));
     }
 
     fn when(text: &str) -> chrono::NaiveDateTime {
@@ -3703,7 +3716,7 @@ mod tests {
         let layout = "{mtime:%Y-%m-%d_%H-%M-%S}_{name}";
         let names: Vec<String> = media
             .iter()
-            .map(|file| render(layout, name_of(&file.path), file.taken()))
+            .map(|file| crate::state::render(layout, name_of(&file.path), file.taken()))
             .collect();
         assert_eq!(
             names,

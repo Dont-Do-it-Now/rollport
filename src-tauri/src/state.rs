@@ -2119,6 +2119,7 @@ mod tests {
     fn a_folder_only_keeps_a_pattern_that_names_a_file_inside_it() {
         assert_eq!(check_layout(&default_layout()), Ok(()));
         assert_eq!(check_layout("{mtime:%Y}/{mtime:%m}/{name}"), Ok(()));
+        assert_eq!(check_layout("{album}/{name}"), Ok(()));
 
         // A name every file shares.
         for same in ["{nonsense}", "{{name}}", "", "{mtime:%Y}"] {
@@ -2133,7 +2134,7 @@ mod tests {
         for unknown in ["{mtime}_{name}", "{nonsense}_{name}", "{name:upper}_{name}"] {
             assert_eq!(
                 check_layout(unknown),
-                Err("Only {name} and {mtime:…} work between braces."),
+                Err("Only {name}, {album} and {mtime:…} work between braces."),
                 "{unknown}"
             );
         }
@@ -2649,13 +2650,13 @@ mod tests {
     /// once. Long after, it waits for Continue.
     #[test]
     fn a_phone_back_soon_continues_by_itself() {
-        let mut state = state(vec![phone("a")]);
-        pulled(&mut state, End::Stopped);
+        let mut soon = state(vec![phone("a")]);
+        pulled(&mut soon, End::Stopped);
 
-        state.devices(listed(vec![phone("a")]));
-        read(&mut state, vec![media("/DCIM/100APPLE/IMG_0001.HEIC", 1)]);
-        assert!(state.auto_resume());
-        assert!(!state.auto_resume());
+        soon.devices(listed(vec![phone("a")]));
+        read(&mut soon, vec![media("/DCIM/100APPLE/IMG_0001.HEIC", 1)]);
+        assert!(soon.auto_resume());
+        assert!(!soon.auto_resume());
 
         let mut state = state(vec![phone("a")]);
         pulled(&mut state, End::Stopped);

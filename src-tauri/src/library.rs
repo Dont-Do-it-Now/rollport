@@ -435,6 +435,7 @@ impl Library {
     /// key reads whole seconds. A CLI pointed at this file compares exactly,
     /// and it rounds to the microsecond where this cuts, so it finds most of
     /// these rows but not all: the folder is this app's, not shared.
+    #[cfg(test)]
     pub fn record(&self, file: &Media) -> Result<(), String> {
         self.0
             .execute(

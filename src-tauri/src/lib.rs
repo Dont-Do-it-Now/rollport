@@ -17,8 +17,8 @@ use tauri::{
 
 use library::{Library, read_folder};
 use phone::{
-    UploadReport, copy_all, set_allow_wifi as set_phone_allow_wifi, upload_files_to_phone,
-    walk_with_albums, watch,
+    CopyFiles, UploadReport, copy_all, set_allow_wifi as set_phone_allow_wifi,
+    upload_files_to_phone, walk_with_albums, watch,
 };
 use state::{
     BrowsePage, End, ExportFormat, Flow, Folder, FolderFacts, Import, MediaSelection,
@@ -322,8 +322,7 @@ async fn run_import(app: AppHandle, import: Import) {
                 &app,
                 &udid,
                 &path,
-                media,
-                metadata,
+                CopyFiles { media, metadata },
                 album_names,
                 settings,
                 &cancel,
