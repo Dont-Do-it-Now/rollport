@@ -426,3 +426,56 @@ test("keep-loaded selection removes hidden paths and false entries while preserv
     })
     assert.deepEqual(keepLoadedSelection(selected, new Set()), {})
 })
+
+test("load-more for a changed filter starts at zero instead of appending incompatible rows", async () => {
+    const f = fixture()
+    const first = f.loader.load(true, null, false)
+    f.reply(0, ["old-a", "old-b"], 8)
+    await first
+
+    const changed = f.loader.load(false, 7, true)
+    assert.deepEqual(f.request(1).query, {
+        albumId: 7,
+        favoritesOnly: true,
+        offset: 0,
+        limit: 2,
+    })
+    assert.deepEqual(f.state().items, [])
+    f.reply(1, ["favorite-a", "favorite-b"], 3)
+    await changed
+    assert.deepEqual(
+        f.state().items.map((x) => x.path),
+        ["favorite-a", "favorite-b"],
+    )
+
+    const more = f.loader.load(false, 7, true)
+    assert.equal(f.request(2).query.offset, 2)
+    f.reply(2, ["favorite-c"], 3)
+    await more
+    assert.deepEqual(
+        f.state().items.map((x) => x.path),
+        ["favorite-a", "favorite-b", "favorite-c"],
+    )
+})
+
+test("changed query supersedes a pending page even when called as load-more", async () => {
+    const f = fixture()
+    const initial = f.loader.load(true, 1, false)
+    f.reply(0, ["first"], 4)
+    await initial
+    const obsolete = f.loader.load(false, 1, false)
+    const current = f.loader.load(false, 1, true)
+    assert.equal(f.request(2).query.offset, 0)
+    assert.deepEqual(f.state().items, [])
+    f.reply(1, ["obsolete"], 4)
+    await obsolete
+    assert.equal(f.state().loading, true)
+    assert.deepEqual(f.state().items, [])
+    f.reply(2, ["favorite"], 1)
+    await current
+    assert.equal(f.state().loading, false)
+    assert.deepEqual(
+        f.state().items.map((x) => x.path),
+        ["favorite"],
+    )
+})

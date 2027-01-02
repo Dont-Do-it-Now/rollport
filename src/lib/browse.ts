@@ -37,20 +37,31 @@ export function createBrowseLoader(
     // Older promises can settle later but must not publish or clear loading.
     let generation = 0
     let disposed = false
+    let activeQuery: Pick<BrowseQuery, "albumId" | "favoritesOnly"> | null =
+        null
 
     async function load(
         reset: boolean,
         albumId: number | null,
         favoritesOnly: boolean,
     ) {
-        if (disposed || (!reset && state.loading)) return
+        if (disposed) return
+        // A paging cursor belongs to one query. A filter change between the
+        // UI's reset and load-more calls must never reuse the old cursor or
+        // leave a pending request for the previous query in control.
+        const restart =
+            reset ||
+            activeQuery?.albumId !== albumId ||
+            activeQuery?.favoritesOnly !== favoritesOnly
+        if (!restart && state.loading) return
+        if (restart) activeQuery = { albumId, favoritesOnly }
 
         const request = ++generation
         const current = () => !disposed && request === generation
-        const offset = reset ? 0 : state.nextOffset
-        if (reset) indexByPath.clear()
+        const offset = restart ? 0 : state.nextOffset
+        if (restart) indexByPath.clear()
         update(
-            reset
+            restart
                 ? {
                       items: [],
                       total: 0,
