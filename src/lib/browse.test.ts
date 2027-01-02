@@ -886,3 +886,75 @@ test("keyboard grid targets stay on loaded rows and preserve unrelated shortcuts
                     assert.ok(target !== null && target >= 0 && target < count)
                 }
 })
+
+test("remove-loaded selection preserves only checked outside paths and their order", async () => {
+    const { removeLoadedSelection } = await import("./browse.ts")
+    const selected = JSON.parse(
+        '{"outside/b":true,"inside":true,"unchecked":false,"__proto__":true,"constructor":true,"outside/a":true}',
+    )
+    const loaded = new Set(["inside", "constructor", "unchecked"])
+    const result = removeLoadedSelection(selected, loaded)
+    assert.deepEqual(Object.keys(result), [
+        "outside/b",
+        "__proto__",
+        "outside/a",
+    ])
+    assert.equal(result.__proto__, true)
+    assert.equal(Object.getPrototypeOf(result), Object.prototype)
+    assert.deepEqual(Object.keys(selected), [
+        "outside/b",
+        "inside",
+        "unchecked",
+        "__proto__",
+        "constructor",
+        "outside/a",
+    ])
+    assert.deepEqual(
+        removeLoadedSelection(selected, new Set(Object.keys(selected))),
+        {},
+    )
+})
+
+test("remove-loaded is the complement of keep-loaded for exact own checked paths", async () => {
+    const { removeLoadedSelection, keepLoadedSelection } =
+        await import("./browse.ts")
+    for (const count of [0, 1, 50, 1024, 10000]) {
+        const selected = Object.fromEntries(
+            Array.from({ length: count }, (_, i) => ["path/" + i, i % 3 !== 0]),
+        )
+        const loaded = new Set(
+            Array.from({ length: count }, (_, i) => "path/" + i * 2),
+        )
+        const checked = Object.keys(selected).filter((path) => selected[path])
+        assert.deepEqual(
+            Object.keys(removeLoadedSelection(selected, loaded, checked)),
+            checked.filter((path) => !loaded.has(path)),
+        )
+        assert.deepEqual(
+            Object.keys(keepLoadedSelection(selected, loaded, checked)),
+            checked.filter((path) => loaded.has(path)),
+        )
+    }
+})
+
+test("remove-loaded snapshot ignores false, inherited and non-enumerable values", async () => {
+    const { removeLoadedSelection } = await import("./browse.ts")
+    const selected = Object.assign(Object.create({ inherited: true }), {
+        loaded: true,
+        outside: true,
+        unchecked: false,
+    })
+    Object.defineProperty(selected, "hidden", { value: true })
+    const snapshot = [
+        "loaded",
+        "inherited",
+        "unchecked",
+        "hidden",
+        "outside",
+        ...Array.from({ length: 1024 }, (_, i) => "missing/" + i),
+    ]
+    assert.deepEqual(
+        removeLoadedSelection(selected, new Set(["loaded"]), snapshot),
+        { outside: true },
+    )
+})

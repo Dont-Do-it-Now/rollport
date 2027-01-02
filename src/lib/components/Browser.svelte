@@ -8,6 +8,7 @@
         updateBrowseSelection,
         countOutsideLoaded,
         keepLoadedSelection,
+        removeLoadedSelection,
         type BrowseState,
     } from "$lib/browse"
     import { cubicOut } from "svelte/easing"
@@ -77,6 +78,7 @@
     )
     let dialog: HTMLDivElement
     let closeButton: HTMLButtonElement
+    let selectLoadedButton: HTMLButtonElement
     let opener: HTMLElement | null = null
     onMount(() => {
         opener =
@@ -144,6 +146,15 @@
             })
         selected = next
         selectionAnchor = null
+    }
+
+    function deselectLoaded() {
+        if (loading || selectedPaths.length === outsideSelected) return
+        selected = removeLoadedSelection(selected, loadedPaths, selectedPaths)
+        selectionAnchor = null
+        // The deselect button becomes disabled; keep keyboard focus in the
+        // selection toolbar instead of leaving it on an unavailable control.
+        selectLoadedButton?.focus({ preventScroll: true })
     }
 
     function clearSelection() {
@@ -354,11 +365,20 @@
     >
         <button
             type="button"
+            bind:this={selectLoadedButton}
             onclick={selectLoaded}
             disabled={items.length === 0}
             class="text-xs font-medium text-muted hover:text-ink disabled:opacity-50"
         >
             Select loaded
+        </button>
+        <button
+            type="button"
+            onclick={deselectLoaded}
+            disabled={loading || selectedPaths.length === outsideSelected}
+            class="text-xs font-medium text-muted hover:text-ink disabled:opacity-50"
+        >
+            Deselect loaded
         </button>
         {#if selectedPaths.length > 0}
             <button

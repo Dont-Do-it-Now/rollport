@@ -1,0 +1,13 @@
+# Deselect loaded thumbnails without losing previous selections
+
+While collecting media across albums or filters, the previous browser offered Select loaded, Clear (all selected), and Deselect outside view. It lacked the inverse operation: removing selected items in this loaded view while preserving selections collected elsewhere.
+
+The selection toolbar now has **Deselect loaded**. It removes only currently loaded checked paths, preserves the order and identity of checked paths outside this view, resets the range anchor, and is disabled when loading or no loaded path is selected. After activation, focus moves to Select loaded before the deselect control becomes disabled. This is an in-memory selection edit, not a media action; it does not fetch, select unseen items, delete, modify or import media. Clear and Deselect outside view are unchanged.
+
+The complement shares the existing bounded selection snapshot filtering: small selections use the native entries path; large selections reuse the already derived selected-path snapshot. Only own, enumerable, true values are retained; special key names such as `__proto__` remain ordinary own data properties.
+
+Independent feature comparison: Immich's [timeline selection and deselection of loaded assets](https://github.com/immich-app/immich/blob/9fb8ce76f51f86d7d84e876dc7628e8fc3f00278/web/src/lib/components/timeline/Timeline.svelte), pinned revision 9fb8ce7, [AGPL-3.0 license](https://github.com/immich-app/immich/blob/9fb8ce76f51f86d7d84e876dc7628e8fc3f00278/LICENSE). No external implementation code was copied.
+
+Verification: Node 24.24.0, existing 86/86 plus three regression cases (loaded complement, precise order/prototype-safe paths, stale/inherited/non-enumerable snapshot entries), total 89/89. Actual Svelte 5.57.1 compiler reports zero warnings. Prettier 3.9.9 and Svelte plugin 4.1.1 checks pass.
+
+An offline Chromium fixture bundles the actual Browser.svelte and browse.ts via the pinned local Svelte compiler and esbuild; icon and Button UI boundaries are inert, convertFileSrc supplies a synthetic SVG, Tauri invoke returns only three in-memory rows, and tell throws on any attempted actual action. All network routes are aborted. The baseline has no Deselect loaded control. Candidate exercise selects A and B, switches to an album containing B/C, activates Deselect loaded with Space, verifies A remains the one outside selection, B/C unchecked, no additional browse invocation and focus returned to Select loaded. Switching back to All shows only A checked; pointer activation removes A, leaving zero selected. No real images, native device, media operation, import or deployment. This is not a native Tauri runtime claim and no performance improvement is asserted.

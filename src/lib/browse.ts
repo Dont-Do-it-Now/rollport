@@ -250,6 +250,25 @@ export function keepLoadedSelection(
     loadedPaths: ReadonlySet<string>,
     selectedPaths?: readonly string[],
 ): Record<string, boolean> {
+    return filterLoadedSelection(selected, loadedPaths, true, selectedPaths)
+}
+
+// Remove only the loaded selection and retain the checked paths collected
+// across other albums/filters/pages. Do not alter or load media.
+export function removeLoadedSelection(
+    selected: Record<string, boolean>,
+    loadedPaths: ReadonlySet<string>,
+    selectedPaths?: readonly string[],
+): Record<string, boolean> {
+    return filterLoadedSelection(selected, loadedPaths, false, selectedPaths)
+}
+
+function filterLoadedSelection(
+    selected: Record<string, boolean>,
+    loadedPaths: ReadonlySet<string>,
+    keepLoaded: boolean,
+    selectedPaths?: readonly string[],
+): Record<string, boolean> {
     // The browser already derives an ordered list of selected own paths
     // for its count and outside-view status. Reuse that snapshot rather
     // than allocate entries for every previous toggle (including false).
@@ -261,14 +280,15 @@ export function keepLoadedSelection(
             if (
                 Object.prototype.propertyIsEnumerable.call(selected, path) &&
                 selected[path] === true &&
-                loadedPaths.has(path)
+                loadedPaths.has(path) === keepLoaded
             )
                 kept.push([path, true])
         return Object.fromEntries(kept)
     }
     return Object.fromEntries(
         Object.entries(selected).filter(
-            ([path, checked]) => checked === true && loadedPaths.has(path),
+            ([path, checked]) =>
+                checked === true && loadedPaths.has(path) === keepLoaded,
         ),
     )
 }
