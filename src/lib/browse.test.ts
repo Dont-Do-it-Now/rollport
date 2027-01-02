@@ -1220,3 +1220,307 @@ test("large active filename index is exact and never reused across another snaps
     )
     assert.equal(filterLoadedFilenames(items, "", index), items)
 })
+
+test("loaded sorting preserves natural names, stable numeric ties and unknown metadata last", async () => {
+    const { sortLoadedMedia, isBrowseSortMode } = await import("./browse.ts")
+    const items = [
+        { path: "ten", name: "IMG_10.JPG", size: 20, mtime: 30 },
+        { path: "unknown", name: "", size: NaN, mtime: Infinity },
+        { path: "two", name: "img_2.jpg", size: 10, mtime: 20 },
+        { path: "tie", name: "IMG_2.JPG", size: 10, mtime: 20 },
+        { path: "zero", name: "IMG_1.JPG", size: 0, mtime: -10 },
+        {
+            path: "bad",
+            name: undefined as unknown as string,
+            size: -1,
+            mtime: 1.5,
+        },
+    ]
+    const sorted = (mode: Parameters<typeof sortLoadedMedia>[1]) =>
+        sortLoadedMedia(items, mode).map((i) => i.path)
+    assert.equal(sortLoadedMedia(items, "library"), items)
+    assert.deepEqual(sorted("name-asc"), [
+        "zero",
+        "two",
+        "tie",
+        "ten",
+        "unknown",
+        "bad",
+    ])
+    assert.deepEqual(sorted("name-desc"), [
+        "ten",
+        "two",
+        "tie",
+        "zero",
+        "unknown",
+        "bad",
+    ])
+    assert.deepEqual(sorted("size-asc"), [
+        "zero",
+        "two",
+        "tie",
+        "ten",
+        "unknown",
+        "bad",
+    ])
+    assert.deepEqual(sorted("size-desc"), [
+        "ten",
+        "two",
+        "tie",
+        "zero",
+        "unknown",
+        "bad",
+    ])
+    assert.deepEqual(sorted("date-asc"), [
+        "zero",
+        "two",
+        "tie",
+        "ten",
+        "unknown",
+        "bad",
+    ])
+    assert.deepEqual(sorted("date-desc"), [
+        "ten",
+        "two",
+        "tie",
+        "zero",
+        "unknown",
+        "bad",
+    ])
+    assert.deepEqual(
+        items.map((i) => i.path),
+        ["ten", "unknown", "two", "tie", "zero", "bad"],
+    )
+    assert.equal(isBrowseSortMode("size-desc"), true)
+    assert.equal(isBrowseSortMode("not-a-sort"), false)
+})
+
+test("sorted loaded snapshots keep exact stable identity when already ordered and compose with filename scopes", async () => {
+    const {
+        sortLoadedMedia,
+        filterLoadedFilenames,
+        updateBrowseSelection,
+        loadedBrowseSizes,
+        summarizeLoadedSelection,
+    } = await import("./browse.ts")
+    const items = [
+        { path: "a", name: "match 10", size: 30, mtime: 100 },
+        { path: "hidden", name: "other", size: 20, mtime: 200 },
+        { path: "b", name: "match 2", size: 10, mtime: 300 },
+    ]
+    assert.equal(sortLoadedMedia(items, "size-desc"), items)
+    const ordered = sortLoadedMedia(items, "name-asc")
+    const shown = filterLoadedFilenames(ordered, "match")
+    assert.deepEqual(
+        shown.map((i) => i.path),
+        ["b", "a"],
+    )
+    assert.equal(shown[0], items[2])
+    const first = updateBrowseSelection(
+        { outside: true },
+        shown,
+        null,
+        "b",
+        false,
+    )
+    const range = updateBrowseSelection(
+        first.selected,
+        shown,
+        first.anchor,
+        "a",
+        true,
+    )
+    assert.deepEqual(Object.keys(range.selected), ["outside", "b", "a"])
+    const summary = summarizeLoadedSelection(
+        Object.keys(range.selected),
+        loadedBrowseSizes(shown),
+        range.selected,
+    )
+    assert.deepEqual(summary, {
+        outsideCount: 1,
+        loadedCount: 2,
+        unknownCount: 0,
+        knownBytes: 40,
+    })
+})
+
+test("all loaded order modes match a stable independent reference for seeded missing and duplicate keys", async () => {
+    const { sortLoadedMedia } = await import("./browse.ts")
+    const collator = new Intl.Collator(undefined, {
+        numeric: true,
+        sensitivity: "base",
+    })
+    let seed = 2501
+    const rnd = (n: number) => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+        return seed % n
+    }
+    for (let trial = 0; trial < 300; trial++) {
+        const items = Array.from({ length: rnd(120) }, (_, i) => ({
+            path: "asset/" + i,
+            name:
+                ["IMG_2", "img_2", "IMG_10", "Cafe\u0301", "café", "한글", ""][
+                    rnd(7)
+                ] ?? "",
+            size:
+                [0, 1, 10, 100, NaN, -1, 1.5, Number.MAX_SAFE_INTEGER][
+                    rnd(8)
+                ] ?? 0,
+            mtime:
+                [
+                    -100,
+                    0,
+                    100,
+                    200,
+                    NaN,
+                    1.5,
+                    Infinity,
+                    Number.MAX_SAFE_INTEGER,
+                ][rnd(8)] ?? 0,
+        }))
+        for (const mode of [
+            "name-asc",
+            "name-desc",
+            "date-asc",
+            "date-desc",
+            "size-asc",
+            "size-desc",
+        ] as const) {
+            const direction = mode.endsWith("-asc") ? 1 : -1
+            const value = (item: (typeof items)[number]) => {
+                if (mode.startsWith("name"))
+                    return item.name.length ? item.name : null
+                const n = mode.startsWith("size") ? item.size : item.mtime
+                return Number.isSafeInteger(n) &&
+                    (!mode.startsWith("size") || n >= 0)
+                    ? n
+                    : null
+            }
+            const expected = items
+                .map((item, index) => ({ item, index, key: value(item) }))
+                .sort((a, b) => {
+                    if (a.key === null || b.key === null)
+                        return a.key === null
+                            ? b.key === null
+                                ? a.index - b.index
+                                : 1
+                            : -1
+                    const order =
+                        typeof a.key === "string" && typeof b.key === "string"
+                            ? collator.compare(a.key, b.key)
+                            : Number(a.key) < Number(b.key)
+                              ? -1
+                              : Number(a.key) > Number(b.key)
+                                ? 1
+                                : 0
+                    return order === 0 ? a.index - b.index : order * direction
+                })
+                .map((x) => x.item)
+            const actual = sortLoadedMedia(items, mode)
+            assert.deepEqual(actual, expected)
+            assert.equal(
+                actual.every((item, i) => item === expected[i]),
+                true,
+            )
+            assert.equal(
+                items.every((item, i) => item.path === "asset/" + i),
+                true,
+            )
+        }
+    }
+})
+
+test("large numeric and homogeneous camera-name sort fast paths exactly preserve stable reference order", async () => {
+    const { sortLoadedMedia } = await import("./browse.ts")
+    const collator = new Intl.Collator(undefined, {
+        numeric: true,
+        sensitivity: "base",
+    })
+    const camera = Array.from({ length: 3500 }, (_, i) => ({
+        path: "camera/" + i,
+        name:
+            i % 113 === 0
+                ? ""
+                : "IMG_" +
+                  String((i * 7919) % 1300).padStart(i % 3 === 0 ? 4 : 1, "0") +
+                  ([".JPG", ".HEIC", ".MOV", ""][i % 4] ?? ""),
+        size: i % 101 === 0 ? NaN : (i * 7919) % 2000,
+        mtime: i % 103 === 0 ? Infinity : ((i * 9871) % 1000) - 500,
+    }))
+    const mixed = camera.map((item, i) =>
+        i === 1
+            ? { ...item, name: "VID_9999999999999999.MOV" }
+            : i === 2
+              ? { ...item, name: "한글_2.JPG" }
+              : item,
+    )
+    for (const items of [camera, mixed]) {
+        for (const mode of [
+            "name-asc",
+            "name-desc",
+            "date-asc",
+            "date-desc",
+            "size-asc",
+            "size-desc",
+        ] as const) {
+            const direction = mode.endsWith("-asc") ? 1 : -1
+            const key = (item: (typeof camera)[number]) =>
+                mode.startsWith("name")
+                    ? item.name || null
+                    : mode.startsWith("size")
+                      ? Number.isSafeInteger(item.size) && item.size >= 0
+                          ? item.size
+                          : null
+                      : Number.isSafeInteger(item.mtime)
+                        ? item.mtime
+                        : null
+            const expected = items
+                .map((item, index) => ({ item, index, key: key(item) }))
+                .sort((a, b) => {
+                    if (a.key === null || b.key === null)
+                        return a.key === null
+                            ? b.key === null
+                                ? a.index - b.index
+                                : 1
+                            : -1
+                    const order =
+                        typeof a.key === "string" && typeof b.key === "string"
+                            ? collator.compare(a.key, b.key)
+                            : Number(a.key) < Number(b.key)
+                              ? -1
+                              : Number(a.key) > Number(b.key)
+                                ? 1
+                                : 0
+                    return order === 0 ? a.index - b.index : order * direction
+                })
+                .map((x) => x.item)
+            const actual = sortLoadedMedia(items, mode)
+            assert.equal(actual.length, expected.length)
+            assert.equal(
+                actual.every((item, i) => item === expected[i]),
+                true,
+                mode,
+            )
+        }
+    }
+})
+
+test("large reverse date runs retain original order within equal-date groups", async () => {
+    const { sortLoadedMedia } = await import("./browse.ts")
+    const items = Array.from({ length: 4096 }, (_, i) => ({
+        path: "row/" + i,
+        name: "IMG_" + i,
+        size: i,
+        mtime: Math.floor(i / 4),
+    }))
+    assert.equal(sortLoadedMedia(items, "date-asc"), items)
+    const expected = Array.from({ length: 1024 }, (_, group) =>
+        items.slice((1023 - group) * 4, (1024 - group) * 4),
+    ).flat()
+    const actual = sortLoadedMedia(items, "date-desc")
+    assert.equal(
+        actual.every((item, i) => item === expected[i]),
+        true,
+    )
+    assert.equal(items[0]?.path, "row/0")
+})

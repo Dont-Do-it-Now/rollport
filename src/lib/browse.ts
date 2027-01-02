@@ -236,6 +236,200 @@ export function updateBrowseSelection(
     }
 }
 
+export const browseSortOptions = [
+    { value: "library", label: "Library order" },
+    { value: "name-asc", label: "Name A–Z" },
+    { value: "name-desc", label: "Name Z–A" },
+    { value: "date-desc", label: "Date newest" },
+    { value: "date-asc", label: "Date oldest" },
+    { value: "size-desc", label: "Size largest" },
+    { value: "size-asc", label: "Size smallest" },
+] as const
+
+export type BrowseSortMode = (typeof browseSortOptions)[number]["value"]
+
+export function isBrowseSortMode(value: string): value is BrowseSortMode {
+    return browseSortOptions.some((option) => option.value === value)
+}
+
+function numericOrder(
+    keys: Float64Array,
+    direction: number,
+    tie?: (a: number, b: number) => number,
+): Uint32Array {
+    const order = new Uint32Array(keys.length)
+    for (let i = 0; i < order.length; i++) order[i] = i
+    order.sort((a, b) => {
+        const x = keys[a]!
+        const y = keys[b]!
+        if (x < y) return -direction
+        if (x > y) return direction
+        if (x === y) return tie?.(a, b) || a - b
+        // NaN represents unknown metadata; unknowns always sort last.
+        return Number.isNaN(x) ? (Number.isNaN(y) ? a - b : 1) : -1
+    })
+    return order
+}
+
+function rowsInOrder<T>(items: readonly T[], order: Uint32Array): readonly T[] {
+    const sorted = new Array<T>(order.length)
+    for (let i = 0; i < order.length; i++) sorted[i] = items[order[i]!]!
+    return sorted
+}
+
+function asciiDigit(unit: number): boolean {
+    return unit >= 48 && unit <= 57
+}
+
+// Camera filenames often share a prefix followed by one ASCII number,
+// with possibly different extensions. Recognize this narrow case, using
+// the locale comparator only for equal numbers and to verify final order.
+function cameraNameKeys<T extends Pick<BrowseItem, "name">>(
+    items: readonly T[],
+): Float64Array | null {
+    // Most mixed-prefix collections fail quickly; do that check before
+    // allocating any large temporary key array.
+    let prefix: string | null = null
+    for (let i = 0; i < Math.min(items.length, 32); i++) {
+        const name = items[i]!.name
+        if (typeof name !== "string" || !name.length) continue
+        if (prefix === null) {
+            let start = 0
+            while (start < name.length && !asciiDigit(name.charCodeAt(start)))
+                start++
+            if (start === name.length) return null
+            prefix = name.slice(0, start)
+        }
+        if (
+            !name.startsWith(prefix) ||
+            !asciiDigit(name.charCodeAt(prefix.length))
+        )
+            return null
+    }
+    if (prefix === null) return null
+    const keys = new Float64Array(items.length)
+    for (let i = 0; i < items.length; i++) {
+        const name = items[i]!.name
+        if (typeof name !== "string" || !name.length) {
+            keys[i] = NaN
+            continue
+        }
+        if (!name.startsWith(prefix)) return null
+        const start = prefix.length
+        let end = start
+        let number = 0
+        while (end < name.length && asciiDigit(name.charCodeAt(end))) {
+            // Up to 15 ASCII digits are always exactly representable.
+            if (end - start === 15) return null
+            number = number * 10 + name.charCodeAt(end) - 48
+            end++
+        }
+        if (end === start) return null
+        for (let j = end; j < name.length; j++)
+            if (asciiDigit(name.charCodeAt(j))) return null
+        keys[i] = number
+    }
+    return keys
+}
+
+// Only reorder rows already loaded by the browse view. Stable ties retain
+// library order; unknown metadata sorts last in either direction.
+export function sortLoadedMedia<
+    T extends Pick<BrowseItem, "name" | "size" | "mtime">,
+>(items: readonly T[], mode: BrowseSortMode): readonly T[] {
+    if (mode === "library" || items.length < 2) return items
+    const direction = mode.endsWith("-asc") ? 1 : -1
+    let compare: (a: T, b: T) => number
+    let numericKey: "size" | "mtime" | null = null
+    if (mode === "name-asc" || mode === "name-desc") {
+        const collator = new Intl.Collator(undefined, {
+            numeric: true,
+            sensitivity: "base",
+        })
+        compare = (a, b) => {
+            const aKnown = typeof a.name === "string" && a.name.length > 0
+            const bKnown = typeof b.name === "string" && b.name.length > 0
+            if (!aKnown || !bKnown) return aKnown ? -1 : bKnown ? 1 : 0
+            return direction * collator.compare(a.name, b.name)
+        }
+    } else {
+        const bySize = mode === "size-asc" || mode === "size-desc"
+        const key = bySize ? "size" : "mtime"
+        numericKey = key
+        const known = (value: number) =>
+            Number.isSafeInteger(value) && (!bySize || value >= 0)
+        compare = (a, b) => {
+            const x = a[key]
+            const y = b[key]
+            const xKnown = known(x)
+            const yKnown = known(y)
+            if (!xKnown || !yKnown) return xKnown ? -1 : yKnown ? 1 : 0
+            return x === y ? 0 : x < y ? -direction : direction
+        }
+    }
+
+    // The backend already returns date-sorted rows in many views. Avoid
+    // even allocating a new array if the requested order is already true.
+    let ordered = true
+    for (let i = 1; i < items.length; i++) {
+        if (compare(items[i - 1]!, items[i]!) > 0) {
+            ordered = false
+            break
+        }
+    }
+    if (ordered) return items
+
+    // Small pages are already cheap to sort with the ordinary comparator.
+    // On a large unsorted page, validate numeric metadata just once, then
+    // sort compact indices rather than repeatedly loading object properties.
+    if (items.length >= 2048) {
+        // Native stable sort is efficient on nearly monotonic runs (notably
+        // reversing backend date order). Sample adjacent comparisons before
+        // paying for a temporary index intended for shuffled data.
+        let ascending = 0
+        let descending = 0
+        const stride = Math.max(1, Math.floor((items.length - 1) / 64))
+        for (let i = 1; i < items.length; i += stride) {
+            const relation = compare(items[i - 1]!, items[i]!)
+            if (relation < 0) ascending++
+            else if (relation > 0) descending++
+        }
+        if (ascending < 4 || descending < 4) return items.slice().sort(compare)
+
+        if (numericKey !== null) {
+            const keys = new Float64Array(items.length)
+            for (let i = 0; i < items.length; i++) {
+                const value = items[i]![numericKey]
+                keys[i] =
+                    Number.isSafeInteger(value) &&
+                    (numericKey !== "size" || value >= 0)
+                        ? value
+                        : NaN
+            }
+            return rowsInOrder(items, numericOrder(keys, direction))
+        }
+
+        const keys = cameraNameKeys(items)
+        if (keys !== null) {
+            const order = numericOrder(keys, direction, (a, b) =>
+                compare(items[a]!, items[b]!),
+            )
+            let matches = true
+            for (let i = 1; i < order.length; i++) {
+                const before = order[i - 1]!
+                const after = order[i]!
+                const relation = compare(items[before]!, items[after]!)
+                if (relation > 0 || (relation === 0 && before > after)) {
+                    matches = false
+                    break
+                }
+            }
+            if (matches) return rowsInOrder(items, order)
+        }
+    }
+    return items.slice().sort(compare)
+}
+
 function foldFilename(name: string): string | null {
     if (typeof name !== "string") return null
     return name.normalize("NFC").toLowerCase()

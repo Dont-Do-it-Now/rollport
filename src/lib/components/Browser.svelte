@@ -3,6 +3,10 @@
     import { onDestroy, onMount } from "svelte"
     import {
         createBrowseLoader,
+        browseSortOptions,
+        isBrowseSortMode,
+        sortLoadedMedia,
+        type BrowseSortMode,
         createLoadedFilenameIndex,
         filterLoadedFilenames,
         dialogFocusTarget,
@@ -59,13 +63,15 @@
         error: false,
     })
     const items = $derived(browse.items)
+    let sortMode = $state<BrowseSortMode>("library")
+    const orderedItems = $derived(sortLoadedMedia(items, sortMode))
     let filenameFilter = $state("")
     const filterActive = $derived(filenameFilter.trim().length > 0)
     const filenameIndex = $derived(
-        filterActive ? createLoadedFilenameIndex(items) : undefined,
+        filterActive ? createLoadedFilenameIndex(orderedItems) : undefined,
     )
     const shownItems = $derived(
-        filterLoadedFilenames(items, filenameFilter, filenameIndex),
+        filterLoadedFilenames(orderedItems, filenameFilter, filenameIndex),
     )
     const scope = $derived(filterActive ? "shown" : "loaded")
     const total = $derived(browse.total)
@@ -134,6 +140,12 @@
             event.preventDefault()
             target?.focus()
         }
+    }
+
+    function setSortMode(value: string) {
+        if (!isBrowseSortMode(value) || value === sortMode) return
+        sortMode = value
+        selectionAnchor = null
     }
 
     function setFilenameFilter(value: string) {
@@ -305,7 +317,9 @@
         </div>
     {/if}
 
-    <div class="flex items-center gap-2 border-b border-line px-4 py-2">
+    <div
+        class="flex flex-wrap items-center gap-2 border-b border-line px-4 py-2"
+    >
         <input
             type="text"
             bind:this={filterInput}
@@ -315,7 +329,7 @@
             aria-label="Filter loaded filenames"
             aria-keyshortcuts="Control+F Meta+F"
             placeholder="Filter loaded filenames"
-            class="min-w-0 flex-1 rounded-lg border border-line bg-subtle px-2.5 py-1.5 text-xs text-ink"
+            class="min-w-40 flex-1 rounded-lg border border-line bg-subtle px-2.5 py-1.5 text-xs text-ink"
         />
         {#if filenameFilter.length > 0}
             <button
@@ -327,6 +341,19 @@
                 <X size={14} aria-hidden="true" />
             </button>
         {/if}
+        <label class="flex shrink-0 items-center gap-1.5 text-xs text-muted">
+            Sort loaded
+            <select
+                value={sortMode}
+                onchange={(event) => setSortMode(event.currentTarget.value)}
+                aria-label="Sort loaded media"
+                class="rounded-lg border border-line bg-subtle px-2 py-1.5 text-xs text-ink"
+            >
+                {#each browseSortOptions as option (option.value)}
+                    <option value={option.value}>{option.label}</option>
+                {/each}
+            </select>
+        </label>
         <span role="status" class="shrink-0 text-xs text-muted tabular-nums">
             {#if loading && items.length === 0}
                 Loading…
