@@ -1828,6 +1828,7 @@ impl State {
         offset: usize,
         limit: usize,
     ) -> BrowsePage {
+        let limit = limit.clamp(1, 200);
         let Some(Roll::Done {
             media,
             albums,
@@ -1853,17 +1854,16 @@ impl State {
                         items: Vec::new(),
                         total: 0,
                         offset,
-                        limit: limit.clamp(1, 200),
+                        limit,
                         albums: albums.clone(),
                     };
                 }
             },
         };
-        let matches = |file: &Media| {
+        let eligible = |file: &Media| {
             !file.classification.trashed
                 && !file.is_live_video()
                 && (!favorites_only || file.classification.favorite)
-                && album_set.is_none_or(|set| set.contains(&file.path.to_lowercase()))
         };
         let item = |file: &Media| BrowseItem {
             path: file.path.clone(),
@@ -1876,57 +1876,89 @@ impl State {
             hidden: file.classification.hidden,
             edited: file.classification.edited,
         };
-        let limit = limit.clamp(1, 200);
-        let wanted = offset.saturating_add(limit);
-        let (total, items) = if media.len() >= 1024 && wanted <= 1024 {
-            // Only the best prefix is needed for a shallow page. Keep the
-            // original input index as a secondary key, matching the stable
-            // timestamp sort even when many photos share the same second.
-            let mut best = std::collections::BinaryHeap::with_capacity(wanted);
-            let mut total = 0;
-            // The same keys are ranked either way. Walk oldest-first snapshots
-            // backwards so monotone input does not replace the heap at every row.
-            let backwards = media[0].taken() < media[media.len() - 1].taken();
-            for step in 0..media.len() {
-                let index = if backwards {
-                    media.len() - 1 - step
-                } else {
-                    step
-                };
-                let file = &media[index];
-                if !matches(file) {
-                    continue;
+        fn select_page(
+            media: &[Media],
+            offset: usize,
+            limit: usize,
+            mut matches: impl FnMut(&Media) -> bool,
+            item: impl Fn(&Media) -> BrowseItem,
+        ) -> (usize, Vec<BrowseItem>) {
+            let wanted = offset.saturating_add(limit);
+            if media.len() >= 1024 && wanted <= 1024 {
+                // Only the best prefix is needed for a shallow page. Keep the
+                // original input index as a secondary key, matching the stable
+                // timestamp sort even when many photos share the same second.
+                let mut best = std::collections::BinaryHeap::with_capacity(wanted);
+                let mut total = 0;
+                // The same keys are ranked either way. Walk oldest-first snapshots
+                // backwards so monotone input does not replace the heap at every row.
+                let backwards = media[0].taken() < media[media.len() - 1].taken();
+                for step in 0..media.len() {
+                    let index = if backwards {
+                        media.len() - 1 - step
+                    } else {
+                        step
+                    };
+                    let file = &media[index];
+                    if !matches(file) {
+                        continue;
+                    }
+                    total += 1;
+                    let rank = (std::cmp::Reverse(file.taken()), index);
+                    if best.len() < wanted {
+                        best.push(rank);
+                    } else if let Some(mut worst) = best.peek_mut()
+                        && rank < *worst
+                    {
+                        *worst = rank;
+                    }
                 }
-                total += 1;
-                let rank = (std::cmp::Reverse(file.taken()), index);
-                if best.len() < wanted {
-                    best.push(rank);
-                } else if let Some(mut worst) = best.peek_mut()
-                    && rank < *worst
-                {
-                    *worst = rank;
+                let items = best
+                    .into_sorted_vec()
+                    .into_iter()
+                    .skip(offset)
+                    .map(|(_, index)| item(&media[index]))
+                    .collect();
+                (total, items)
+            } else {
+                let mut filtered: Vec<&Media> = media.iter().filter(|file| matches(file)).collect();
+                let total = filtered.len();
+                if offset < total {
+                    filtered.sort_by_key(|file| std::cmp::Reverse(file.taken()));
                 }
+                let items = filtered
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(item)
+                    .collect();
+                (total, items)
             }
-            let items = best
-                .into_sorted_vec()
-                .into_iter()
-                .skip(offset)
-                .map(|(_, index)| item(&media[index]))
-                .collect();
-            (total, items)
-        } else {
-            let mut filtered: Vec<&Media> = media.iter().filter(|file| matches(file)).collect();
-            let total = filtered.len();
-            if offset < total {
-                filtered.sort_by_key(|file| std::cmp::Reverse(file.taken()));
+        }
+        let (total, items) = match album_set {
+            None => select_page(media, offset, limit, eligible, item),
+            Some(set) => {
+                // Reuse one lowercase buffer per album query for ASCII
+                // paths; retain full contextual Unicode lowercase semantics.
+                let mut lowercase = String::new();
+                select_page(
+                    media,
+                    offset,
+                    limit,
+                    |file| {
+                        eligible(file)
+                            && if file.path.is_ascii() {
+                                lowercase.clear();
+                                lowercase.push_str(&file.path);
+                                lowercase.make_ascii_lowercase();
+                                set.contains(lowercase.as_str())
+                            } else {
+                                set.contains(&file.path.to_lowercase())
+                            }
+                    },
+                    item,
+                )
             }
-            let items = filtered
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .map(item)
-                .collect();
-            (total, items)
         };
 
         BrowsePage {
@@ -3200,6 +3232,58 @@ mod tests {
             assert_eq!(stale.albums, albums);
             assert_eq!(state.browse(Some(999), favorites_only, 0, 0).limit, 1);
         }
+    }
+
+    #[test]
+    fn browse_without_snapshot_uses_the_same_bounded_page_metadata() {
+        let state = state(vec![]);
+        for limit in [0, 60, 999] {
+            let page = state.browse(None, false, 17, limit);
+            assert_eq!(page.total, 0);
+            assert_eq!(page.offset, 17);
+            assert_eq!(page.limit, limit.clamp(1, 200));
+            assert!(page.items.is_empty());
+            assert!(page.albums.is_empty());
+        }
+    }
+
+    #[test]
+    fn browse_album_filter_preserves_ascii_and_unicode_lowercase_membership() {
+        let mut state = state(vec![phone("a")]);
+        let names = [
+            "/DCIM/ΑΒΟΣ.JPG",
+            "/DCIM/İ.JPG",
+            "/DCIM/한글.JPG",
+            "/DCIM/A.JPG",
+            "/dcim/b.jpg",
+            "/DCIM/NOT.JPG",
+        ];
+        let files = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| media(name, i as u64))
+            .collect();
+        let paths = names[..5].iter().map(|name| name.to_lowercase()).collect();
+        let ticket = ticket(&state);
+        state.roll_read_with_albums(
+            ticket,
+            Ok(files),
+            vec![AlbumInfo {
+                id: 7,
+                name: "Synthetic".into(),
+                count: 5,
+            }],
+            HashMap::from([(7, paths)]),
+        );
+        let page = state.browse(Some(7), false, 0, 60);
+        assert_eq!(page.total, 5);
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| item.path.as_str())
+                .collect::<Vec<_>>(),
+            names[..5]
+        );
     }
 
     #[test]
