@@ -899,7 +899,7 @@ test("remove-loaded selection preserves only checked outside paths and their ord
         "__proto__",
         "outside/a",
     ])
-    assert.equal(result.__proto__, true)
+    assert.equal(result["__proto__"], true)
     assert.equal(Object.getPrototypeOf(result), Object.prototype)
     assert.deepEqual(Object.keys(selected), [
         "outside/b",
