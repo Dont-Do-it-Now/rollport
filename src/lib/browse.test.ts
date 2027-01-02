@@ -1116,3 +1116,107 @@ test("small loaded index uses only own enumerable checked paths from the same la
         knownBytes: Number.MAX_SAFE_INTEGER,
     })
 })
+
+test("loaded filename filter is literal, case-insensitive and canonical Unicode, never path search", async () => {
+    const { filterLoadedFilenames } = await import("./browse.ts")
+    const items = [
+        { path: "hidden/holiday", name: "IMG_001.JPG" },
+        { path: "p2", name: "holiday [1].jpg" },
+        { path: "p3", name: "Cafe\u0301.PNG" },
+        { path: "p4", name: "한글.MOV" },
+        { path: "p5", name: "HOLIDAY.mov" },
+        { path: "p6", name: undefined as unknown as string },
+    ]
+    assert.equal(filterLoadedFilenames(items, " \t"), items)
+    assert.deepEqual(
+        filterLoadedFilenames(items, "  HOLIDAY ").map((i) => i.path),
+        ["p2", "p5"],
+    )
+    assert.deepEqual(
+        filterLoadedFilenames(items, "[1]").map((i) => i.path),
+        ["p2"],
+    )
+    assert.deepEqual(
+        filterLoadedFilenames(items, "café").map((i) => i.path),
+        ["p3"],
+    )
+    assert.deepEqual(
+        filterLoadedFilenames(items, "한글").map((i) => i.path),
+        ["p4"],
+    )
+    assert.deepEqual(filterLoadedFilenames(items, ".*"), [])
+    assert.deepEqual(
+        items.map((i) => i.path),
+        ["hidden/holiday", "p2", "p3", "p4", "p5", "p6"],
+    )
+})
+
+test("range and scope actions use only filtered shown rows without losing outside selections", async () => {
+    const {
+        filterLoadedFilenames,
+        updateBrowseSelection,
+        loadedBrowseSizes,
+        summarizeLoadedSelection,
+        keepLoadedSelection,
+        removeLoadedSelection,
+    } = await import("./browse.ts")
+    const items = [
+        { path: "a", name: "matching A", size: 10 },
+        { path: "hidden", name: "unrelated", size: 20 },
+        { path: "b", name: "matching B", size: 30 },
+    ]
+    const shown = filterLoadedFilenames(items, "matching")
+    const initial = { outside: true }
+    const first = updateBrowseSelection(initial, shown, null, "a", false)
+    const range = updateBrowseSelection(
+        first.selected,
+        shown,
+        first.anchor,
+        "b",
+        true,
+    )
+    assert.deepEqual(range.selected, { outside: true, a: true, b: true })
+    const sizes = loadedBrowseSizes(shown)
+    const chosen = Object.keys(range.selected).filter(
+        (path) => range.selected[path],
+    )
+    assert.deepEqual(summarizeLoadedSelection(chosen, sizes, range.selected), {
+        outsideCount: 1,
+        loadedCount: 2,
+        unknownCount: 0,
+        knownBytes: 40,
+    })
+    assert.deepEqual(keepLoadedSelection(range.selected, sizes, chosen), {
+        a: true,
+        b: true,
+    })
+    assert.deepEqual(removeLoadedSelection(range.selected, sizes, chosen), {
+        outside: true,
+    })
+})
+
+test("large active filename index is exact and never reused across another snapshot", async () => {
+    const { createLoadedFilenameIndex, filterLoadedFilenames } =
+        await import("./browse.ts")
+    const items = Array.from({ length: 1200 }, (_, i) => ({
+        name: (["IMG_", "Cafe\u0301_", "한글_", "[1]_"][i % 4] ?? "") + i,
+        path: "asset/" + i,
+    }))
+    assert.equal(createLoadedFilenameIndex(items.slice(0, 60)), undefined)
+    const index = createLoadedFilenameIndex(items)
+    assert.ok(index)
+    for (const query of ["IMG", "café", "한글", "[1]", "missing", ""]) {
+        assert.deepEqual(
+            filterLoadedFilenames(items, query, index),
+            filterLoadedFilenames(items, query),
+        )
+    }
+    const changed = items.map((item, i) =>
+        i === 0 ? { ...item, name: "unique replacement" } : item,
+    )
+    assert.deepEqual(
+        filterLoadedFilenames(changed, "unique replacement", index),
+        [changed[0]],
+    )
+    assert.equal(filterLoadedFilenames(items, "", index), items)
+})

@@ -236,6 +236,42 @@ export function updateBrowseSelection(
     }
 }
 
+function foldFilename(name: string): string | null {
+    if (typeof name !== "string") return null
+    return name.normalize("NFC").toLowerCase()
+}
+
+type LoadedFilenameIndex<T> = {
+    readonly source: readonly T[]
+    readonly names: readonly (string | null)[]
+}
+
+// Large active filters reuse folded metadata, not images or additional paths.
+// Small pages need no retained cache; clearing the filter releases the index.
+export function createLoadedFilenameIndex<T extends Pick<BrowseItem, "name">>(
+    items: readonly T[],
+): LoadedFilenameIndex<T> | undefined {
+    if (items.length < 1024) return undefined
+    return {
+        source: items,
+        names: items.map((item) => foldFilename(item.name)),
+    }
+}
+
+// Local, literal filter of metadata already loaded by the browse view.
+export function filterLoadedFilenames<T extends Pick<BrowseItem, "name">>(
+    items: readonly T[],
+    query: string,
+    index?: LoadedFilenameIndex<T>,
+): readonly T[] {
+    const needle = query.trim().normalize("NFC").toLowerCase()
+    if (!needle) return items
+    // Never use folded names from a different page snapshot.
+    if (index?.source === items)
+        return items.filter((_, i) => index.names[i]?.includes(needle))
+    return items.filter((item) => foldFilename(item.name)?.includes(needle))
+}
+
 // One path index replaces the browser's previous path-only set. Sizes
 // are source metadata for loaded items, never a promise of export size.
 export function loadedBrowseSizes(

@@ -3,6 +3,8 @@
     import { onDestroy, onMount } from "svelte"
     import {
         createBrowseLoader,
+        createLoadedFilenameIndex,
+        filterLoadedFilenames,
         dialogFocusTarget,
         handleBrowseGridKey,
         updateBrowseSelection,
@@ -57,6 +59,15 @@
         error: false,
     })
     const items = $derived(browse.items)
+    let filenameFilter = $state("")
+    const filterActive = $derived(filenameFilter.trim().length > 0)
+    const filenameIndex = $derived(
+        filterActive ? createLoadedFilenameIndex(items) : undefined,
+    )
+    const shownItems = $derived(
+        filterLoadedFilenames(items, filenameFilter, filenameIndex),
+    )
+    const scope = $derived(filterActive ? "shown" : "loaded")
     const total = $derived(browse.total)
     const remaining = $derived(Math.max(0, total - browse.nextOffset))
     const loading = $derived(browse.loading)
@@ -66,9 +77,9 @@
     const selectedPaths = $derived(
         Object.keys(selected).filter((path) => selected[path]),
     )
-    const loadedPaths = $derived(loadedBrowseSizes(items))
+    const shownPaths = $derived(loadedBrowseSizes(shownItems))
     const selectionSummary = $derived(
-        summarizeLoadedSelection(selectedPaths, loadedPaths, selected),
+        summarizeLoadedSelection(selectedPaths, shownPaths, selected),
     )
     const outsideSelected = $derived(selectionSummary.outsideCount)
     const thumb = (path: string) => convertFileSrc(`${udid}${path}`, "thumb")
@@ -80,7 +91,8 @@
     )
     let dialog: HTMLDivElement
     let closeButton: HTMLButtonElement
-    let selectLoadedButton: HTMLButtonElement
+    let selectShownButton: HTMLButtonElement
+    let filterInput: HTMLInputElement
     let opener: HTMLElement | null = null
     onMount(() => {
         opener =
@@ -96,6 +108,17 @@
 
     function handleDialogKey(event: KeyboardEvent) {
         if (event.defaultPrevented) return
+        if (
+            (event.ctrlKey || event.metaKey) &&
+            !event.altKey &&
+            !event.shiftKey &&
+            event.key.toLowerCase() === "f"
+        ) {
+            event.preventDefault()
+            filterInput?.focus()
+            filterInput?.select()
+            return
+        }
         if (event.key === "Escape") {
             event.preventDefault()
             onclose()
@@ -110,6 +133,24 @@
         if (handled) {
             event.preventDefault()
             target?.focus()
+        }
+    }
+
+    function setFilenameFilter(value: string) {
+        filenameFilter = value
+        selectionAnchor = null
+    }
+
+    function clearFilenameFilter() {
+        setFilenameFilter("")
+        filterInput?.focus({ preventScroll: true })
+    }
+
+    function handleFilterKey(event: KeyboardEvent) {
+        if (event.key === "Escape" && filenameFilter.length > 0) {
+            event.preventDefault()
+            event.stopPropagation()
+            clearFilenameFilter()
         }
     }
 
@@ -128,7 +169,7 @@
     function toggle(path: string, extend = false) {
         const result = updateBrowseSelection(
             selected,
-            items,
+            shownItems,
             selectionAnchor,
             path,
             extend,
@@ -137,9 +178,9 @@
         selectionAnchor = result.anchor
     }
 
-    function selectLoaded() {
+    function selectShown() {
         const next: Record<string, boolean> = { ...selected }
-        for (const item of items)
+        for (const item of shownItems)
             Object.defineProperty(next, item.path, {
                 value: true,
                 writable: true,
@@ -150,24 +191,32 @@
         selectionAnchor = null
     }
 
-    function deselectLoaded() {
+    function deselectShown() {
         if (loading || selectedPaths.length === outsideSelected) return
-        selected = removeLoadedSelection(selected, loadedPaths, selectedPaths)
+        selected = removeLoadedSelection(selected, shownPaths, selectedPaths)
         selectionAnchor = null
         // The deselect button becomes disabled; keep keyboard focus in the
         // selection toolbar instead of leaving it on an unavailable control.
-        selectLoadedButton?.focus({ preventScroll: true })
+        selectShownButton?.focus({ preventScroll: true })
+    }
+
+    function focusSelectionToolbar() {
+        if (shownItems.length > 0)
+            selectShownButton?.focus({ preventScroll: true })
+        else filterInput?.focus({ preventScroll: true })
     }
 
     function clearSelection() {
         selected = {}
         selectionAnchor = null
+        focusSelectionToolbar()
     }
 
-    function deselectOutsideLoaded() {
+    function deselectOutsideShown() {
         if (loading || outsideSelected === 0) return
-        selected = keepLoadedSelection(selected, loadedPaths, selectedPaths)
+        selected = keepLoadedSelection(selected, shownPaths, selectedPaths)
         selectionAnchor = null
+        focusSelectionToolbar()
     }
 
     function importSelected() {
@@ -256,6 +305,37 @@
         </div>
     {/if}
 
+    <div class="flex items-center gap-2 border-b border-line px-4 py-2">
+        <input
+            type="text"
+            bind:this={filterInput}
+            value={filenameFilter}
+            oninput={(event) => setFilenameFilter(event.currentTarget.value)}
+            onkeydown={handleFilterKey}
+            aria-label="Filter loaded filenames"
+            aria-keyshortcuts="Control+F Meta+F"
+            placeholder="Filter loaded filenames"
+            class="min-w-0 flex-1 rounded-lg border border-line bg-subtle px-2.5 py-1.5 text-xs text-ink"
+        />
+        {#if filenameFilter.length > 0}
+            <button
+                type="button"
+                onclick={clearFilenameFilter}
+                aria-label="Clear filename filter"
+                class="grid size-7 shrink-0 place-items-center rounded-full text-muted hover:bg-element hover:text-ink"
+            >
+                <X size={14} aria-hidden="true" />
+            </button>
+        {/if}
+        <span role="status" class="shrink-0 text-xs text-muted tabular-nums">
+            {#if loading && items.length === 0}
+                Loading…
+            {:else}
+                {count(shownItems.length)} of {count(items.length)} loaded shown
+            {/if}
+        </span>
+    </div>
+
     <div class="min-h-0 flex-1 overflow-y-auto p-3">
         {#if !albumAvailable}
             <div
@@ -286,63 +366,73 @@
                 No matching media found.
             </div>
         {:else}
-            <div class="grid grid-cols-4 gap-2 sm:grid-cols-5">
-                {#each items as item, itemIndex (item.path)}
-                    {@const checked = selected[item.path] === true}
-                    <button
-                        type="button"
-                        aria-pressed={checked}
-                        aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home End Control+Home Control+End"
-                        onkeydown={(event) =>
-                            handleBrowseGridKey(event, itemIndex)}
-                        onclick={(event) => toggle(item.path, event.shiftKey)}
-                        title={`${item.name} · ${size(item.size)}`}
-                        class="group relative aspect-square overflow-hidden rounded-lg border bg-subtle transition-all {checked
-                            ? 'border-ink ring-2 ring-ink/30'
-                            : 'border-line hover:border-edge'}"
-                    >
-                        <img
-                            src={thumb(item.path)}
-                            alt={item.name}
-                            loading="lazy"
-                            class="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
-                        />
-                        <span
-                            class="absolute top-1.5 right-1.5 grid size-5 place-items-center rounded-full border transition-colors {checked
-                                ? 'border-ink bg-ink text-canvas'
-                                : 'border-white/70 bg-black/35 text-transparent'}"
+            {#if shownItems.length === 0}
+                <div
+                    class="grid place-items-center py-16 text-xs text-muted"
+                    role="status"
+                >
+                    No loaded filenames match.
+                </div>
+            {:else}
+                <div class="grid grid-cols-4 gap-2 sm:grid-cols-5">
+                    {#each shownItems as item, itemIndex (item.path)}
+                        {@const checked = selected[item.path] === true}
+                        <button
+                            type="button"
+                            aria-pressed={checked}
+                            aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home End Control+Home Control+End"
+                            onkeydown={(event) =>
+                                handleBrowseGridKey(event, itemIndex)}
+                            onclick={(event) =>
+                                toggle(item.path, event.shiftKey)}
+                            title={`${item.name} · ${size(item.size)}`}
+                            class="group relative aspect-square overflow-hidden rounded-lg border bg-subtle transition-all {checked
+                                ? 'border-ink ring-2 ring-ink/30'
+                                : 'border-line hover:border-edge'}"
                         >
-                            <Check
-                                size={11}
-                                strokeWidth={3}
-                                aria-hidden="true"
+                            <img
+                                src={thumb(item.path)}
+                                alt={item.name}
+                                loading="lazy"
+                                class="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                             />
-                        </span>
-                        <div
-                            class="pointer-events-none absolute right-1.5 bottom-1.5 left-1.5 flex items-center gap-1"
-                        >
-                            {#if item.favorite}
-                                <span
-                                    class="grid size-4 place-items-center rounded-full bg-black/55 text-white"
-                                >
-                                    <Heart
-                                        size={9}
-                                        fill="currentColor"
-                                        aria-hidden="true"
-                                    />
-                                </span>
-                            {/if}
-                            {#if item.isVideo}
-                                <span
-                                    class="grid size-4 place-items-center rounded-full bg-black/55 text-white"
-                                >
-                                    <Video size={9} aria-hidden="true" />
-                                </span>
-                            {/if}
-                        </div>
-                    </button>
-                {/each}
-            </div>
+                            <span
+                                class="absolute top-1.5 right-1.5 grid size-5 place-items-center rounded-full border transition-colors {checked
+                                    ? 'border-ink bg-ink text-canvas'
+                                    : 'border-white/70 bg-black/35 text-transparent'}"
+                            >
+                                <Check
+                                    size={11}
+                                    strokeWidth={3}
+                                    aria-hidden="true"
+                                />
+                            </span>
+                            <div
+                                class="pointer-events-none absolute right-1.5 bottom-1.5 left-1.5 flex items-center gap-1"
+                            >
+                                {#if item.favorite}
+                                    <span
+                                        class="grid size-4 place-items-center rounded-full bg-black/55 text-white"
+                                    >
+                                        <Heart
+                                            size={9}
+                                            fill="currentColor"
+                                            aria-hidden="true"
+                                        />
+                                    </span>
+                                {/if}
+                                {#if item.isVideo}
+                                    <span
+                                        class="grid size-4 place-items-center rounded-full bg-black/55 text-white"
+                                    >
+                                        <Video size={9} aria-hidden="true" />
+                                    </span>
+                                {/if}
+                            </div>
+                        </button>
+                    {/each}
+                </div>
+            {/if}
 
             {#if remaining > 0}
                 <div class="mt-3 flex justify-center">
@@ -355,7 +445,7 @@
                             ? "Loading…"
                             : browse.error
                               ? "Could not load more · Try again"
-                              : `Load more (${count(remaining)})`}
+                              : `${filterActive ? "Load more library items" : "Load more"} (${count(remaining)})`}
                     </Button>
                 </div>
             {/if}
@@ -367,20 +457,20 @@
     >
         <button
             type="button"
-            bind:this={selectLoadedButton}
-            onclick={selectLoaded}
-            disabled={items.length === 0}
+            bind:this={selectShownButton}
+            onclick={selectShown}
+            disabled={shownItems.length === 0}
             class="text-xs font-medium text-muted hover:text-ink disabled:opacity-50"
         >
-            Select loaded
+            Select {scope}
         </button>
         <button
             type="button"
-            onclick={deselectLoaded}
+            onclick={deselectShown}
             disabled={loading || selectedPaths.length === outsideSelected}
             class="text-xs font-medium text-muted hover:text-ink disabled:opacity-50"
         >
-            Deselect loaded
+            Deselect {scope}
         </button>
         {#if selectedPaths.length > 0}
             <button
@@ -394,15 +484,17 @@
         {#if outsideSelected > 0 && outsideSelected < selectedPaths.length}
             <button
                 type="button"
-                onclick={deselectOutsideLoaded}
+                onclick={deselectOutsideShown}
                 disabled={loading}
                 class="text-xs font-medium text-muted hover:text-ink disabled:opacity-50"
             >
-                Deselect outside view
+                {filterActive
+                    ? "Deselect outside shown results"
+                    : "Deselect outside view"}
             </button>
         {/if}
         <span class="text-xs text-muted"
-            >Arrow keys to move. Shift-click to select a loaded range.</span
+            >Arrow keys to move. Shift-click to select a {scope} range.</span
         >
         <div class="ml-auto flex items-center gap-2">
             <div
@@ -413,18 +505,19 @@
                 <span>{count(selectedPaths.length)} selected</span>
                 {#if !loading && selectionSummary.loadedCount > 0}
                     <span
-                        title="Reported source sizes of loaded selected items; export size may differ."
+                        title="Reported source sizes of shown selected items; export size may differ."
                     >
                         · {#if selectionSummary.knownBytes === null || selectionSummary.unknownCount === selectionSummary.loadedCount}
-                            Loaded source size unavailable
+                            {filterActive ? "Shown" : "Loaded"} source size unavailable
                         {:else if selectionSummary.unknownCount > 0}
-                            {size(selectionSummary.knownBytes)} known loaded source
+                            {size(selectionSummary.knownBytes)} known {scope} source
                             size · {count(selectionSummary.unknownCount)}
                             {selectionSummary.unknownCount === 1
                                 ? "size"
                                 : "sizes"} unavailable
                         {:else}
-                            {size(selectionSummary.knownBytes)} loaded source size
+                            {size(selectionSummary.knownBytes)}
+                            {scope} source size
                         {/if}
                     </span>
                 {/if}
@@ -433,7 +526,9 @@
                             · view loading; selection retained</span
                         >
                     {:else}<span>
-                            · {count(outsideSelected)} outside loaded view</span
+                            · {count(outsideSelected)} outside {filterActive
+                                ? "shown results"
+                                : "loaded view"}</span
                         >{/if}
                 {/if}
             </div>
