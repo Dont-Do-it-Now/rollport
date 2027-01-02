@@ -4,6 +4,7 @@
     import {
         createBrowseLoader,
         dialogFocusTarget,
+        handleBrowseGridKey,
         updateBrowseSelection,
         countOutsideLoaded,
         keepLoadedSelection,
@@ -273,11 +274,13 @@
             </div>
         {:else}
             <div class="grid grid-cols-4 gap-2 sm:grid-cols-5">
-                {#each items as item (item.path)}
+                {#each items as item, itemIndex (item.path)}
                     {@const checked = selected[item.path] === true}
                     <button
                         type="button"
                         aria-pressed={checked}
+                        aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home End Control+Home Control+End"
+                        onkeydown={(event) => handleBrowseGridKey(event, itemIndex)}
                         onclick={(event) => toggle(item.path, event.shiftKey)}
                         title={`${item.name} · ${size(item.size)}`}
                         class="group relative aspect-square overflow-hidden rounded-lg border bg-subtle transition-all {checked
@@ -376,7 +379,7 @@
             </button>
         {/if}
         <span class="text-xs text-muted"
-            >Shift-click to select a loaded range.</span
+            >Arrow keys to move. Shift-click to select a loaded range.</span
         >
         <div class="ml-auto flex items-center gap-2">
             <div

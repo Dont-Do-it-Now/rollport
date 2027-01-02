@@ -272,3 +272,91 @@ export function keepLoadedSelection(
         ),
     )
 }
+
+// Supplemental keyboard navigation for the loaded thumbnail layout. Keep
+// native button focus/activation and the dialog's existing Tab behavior.
+// Independently compared with Radix roving focus (MIT) and W3C layout grids:
+// https://github.com/radix-ui/primitives/blob/c86dc05ec93f24ef1a1475d551124abd7335365a/packages/react/roving-focus/src/roving-focus-group.tsx
+// https://www.w3.org/WAI/ARIA/apg/patterns/grid/
+export function browseGridIndex(
+    index: number,
+    count: number,
+    columns: number,
+    key: string,
+    wholeGrid = false,
+    rtl = false,
+): number | null {
+    if (
+        !Number.isSafeInteger(index) ||
+        !Number.isSafeInteger(count) ||
+        !Number.isSafeInteger(columns) ||
+        columns < 1 ||
+        index < 0 ||
+        index >= count
+    )
+        return null
+    if (wholeGrid && key !== "Home" && key !== "End") return null
+    const rowStart = index - (index % columns)
+    switch (key) {
+        case "ArrowLeft":
+            return Math.max(0, Math.min(count - 1, index + (rtl ? 1 : -1)))
+        case "ArrowRight":
+            return Math.max(0, Math.min(count - 1, index + (rtl ? -1 : 1)))
+        case "ArrowUp":
+            return index >= columns ? index - columns : index
+        case "ArrowDown":
+            return index + columns < count ? index + columns : index
+        case "Home":
+            return wholeGrid ? 0 : rowStart
+        case "End":
+            return wholeGrid
+                ? count - 1
+                : Math.min(count - 1, rowStart + columns - 1)
+        default:
+            return null
+    }
+}
+
+export function handleBrowseGridKey(event: KeyboardEvent, index: number): void {
+    if (
+        event.defaultPrevented ||
+        event.altKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        ![
+            "ArrowLeft",
+            "ArrowRight",
+            "ArrowUp",
+            "ArrowDown",
+            "Home",
+            "End",
+        ].includes(event.key) ||
+        (event.ctrlKey && event.key !== "Home" && event.key !== "End")
+    )
+        return
+
+    const button = event.currentTarget as HTMLButtonElement | null
+    const grid = button?.parentElement
+    if (!grid || grid.children.item(index) !== button) return
+
+    // The CSS grid has four or five simple tracks. Read its resolved track
+    // sizes at key time so resizing never leaves a stale column count.
+    // Don't scan or measure thousands of individual thumbnails.
+    const style = getComputedStyle(grid)
+    const tracks = style.gridTemplateColumns.trim().split(/\s+/)
+    if (!tracks.every((track) => /^\d+(?:\.\d+)?px$/.test(track))) return
+
+    const next = browseGridIndex(
+        index,
+        grid.children.length,
+        tracks.length,
+        event.key,
+        event.ctrlKey,
+        style.direction === "rtl",
+    )
+    if (next === null) return
+    const target = grid.children.item(next)
+    if (!(target instanceof HTMLElement)) return
+    event.preventDefault()
+    if (target !== button) target.focus()
+}

@@ -822,3 +822,67 @@ test("prefiltered selection snapshot never promotes false, stale or inherited pa
         { keep: true },
     )
 })
+
+test("loaded thumbnail keyboard navigation follows the current row width", async () => {
+    const { browseGridIndex } = await import("./browse.ts")
+    for (const columns of [4, 5]) {
+        assert.equal(browseGridIndex(0, 11, columns, "ArrowDown"), columns)
+        assert.equal(browseGridIndex(columns, 11, columns, "ArrowUp"), 0)
+        assert.equal(
+            browseGridIndex(columns - 1, 11, columns, "ArrowRight"),
+            columns,
+        )
+        assert.equal(
+            browseGridIndex(columns, 11, columns, "ArrowLeft"),
+            columns - 1,
+        )
+        assert.equal(browseGridIndex(columns + 1, 11, columns, "Home"), columns)
+        assert.equal(
+            browseGridIndex(columns + 1, 11, columns, "End"),
+            Math.min(10, columns * 2 - 1),
+        )
+        assert.equal(browseGridIndex(7, 11, columns, "Home", true), 0)
+        assert.equal(browseGridIndex(7, 11, columns, "End", true), 10)
+    }
+    assert.equal(browseGridIndex(7, 11, 4, "ArrowDown"), 7)
+    assert.equal(browseGridIndex(6, 11, 4, "ArrowDown"), 10)
+    assert.equal(browseGridIndex(0, 11, 4, "ArrowUp"), 0)
+    assert.equal(browseGridIndex(10, 11, 4, "ArrowRight"), 10)
+    assert.equal(browseGridIndex(10, 11, 4, "Home"), 8)
+    assert.equal(browseGridIndex(10, 11, 4, "End"), 10)
+    assert.equal(browseGridIndex(5, 11, 4, "ArrowLeft", false, true), 6)
+    assert.equal(browseGridIndex(6, 11, 4, "ArrowRight", false, true), 5)
+})
+
+test("keyboard grid targets stay on loaded rows and preserve unrelated shortcuts", async () => {
+    const { browseGridIndex } = await import("./browse.ts")
+    for (const key of ["Tab", "Enter", " ", "Escape", "a"])
+        assert.equal(browseGridIndex(1, 3, 4, key), null)
+    assert.equal(browseGridIndex(1, 3, 4, "ArrowDown", true), null)
+    assert.equal(browseGridIndex(1, 3, 4, "ArrowDown"), 1)
+    assert.equal(browseGridIndex(1, 3, 4, "End"), 2)
+    for (const [index, count, columns] of [
+        [-1, 4, 4],
+        [4, 4, 4],
+        [0, 0, 4],
+        [0, 1, 0],
+        [0, 1, 1.5],
+        [NaN, 1, 4],
+    ] as const)
+        assert.equal(browseGridIndex(index, count, columns, "ArrowRight"), null)
+    // A cursor at any loaded edge never returns an unloaded index.
+    for (let count = 1; count <= 100; count++)
+        for (const columns of [4, 5])
+            for (let index = 0; index < count; index++)
+                for (const key of [
+                    "ArrowLeft",
+                    "ArrowRight",
+                    "ArrowUp",
+                    "ArrowDown",
+                    "Home",
+                    "End",
+                ]) {
+                    const target = browseGridIndex(index, count, columns, key)
+                    assert.ok(target !== null && target >= 0 && target < count)
+                }
+})
