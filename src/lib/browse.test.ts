@@ -585,3 +585,66 @@ test("a library that shrinks before load-more may return an empty page past its 
         ["a", "b"],
     )
 })
+
+test("an unavailable selected album clears loaded rows and invalidates its pending append", async () => {
+    const f = fixture()
+    const initial = f.loader.load(true, 7, false)
+    f.reply(0, ["old-a", "old-b"], 4)
+    await initial
+    const append = f.loader.load(false, 7, false)
+    assert.equal(f.request(1).query.offset, 2)
+    const unavailable = f.loader.load(true, 7, false, false)
+    assert.equal(
+        f.pending.length,
+        2,
+        "missing albums do not request or broaden to All",
+    )
+    assert.deepEqual(f.state(), {
+        items: [],
+        total: 0,
+        nextOffset: 0,
+        loading: false,
+        error: false,
+    })
+    await unavailable
+    f.reply(1, ["late-a", "late-b"], 4)
+    await append
+    assert.deepEqual(f.state().items, [])
+    assert.equal(f.state().loading, false)
+
+    // A reappearing album starts its own cursor; no stale path indices.
+    const recovered = f.loader.load(false, 7, false, true)
+    assert.equal(f.request(2).query.offset, 0)
+    f.reply(2, ["old-b"])
+    await recovered
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["old-b"],
+    )
+})
+
+test("a stale album failure cannot replace a new All page", async () => {
+    const f = fixture()
+    const missing = f.loader.load(true, 7, true)
+    const unavailable = f.loader.load(true, 7, false, false)
+    assert.equal(f.pending.length, 1)
+    await unavailable
+    assert.equal(f.state().error, false)
+    const all = f.loader.load(true, null, false, true)
+    assert.deepEqual(f.request(1).query, {
+        albumId: null,
+        favoritesOnly: false,
+        offset: 0,
+        limit: 2,
+    })
+    f.request(0).reject()
+    await missing
+    assert.equal(f.state().loading, true)
+    assert.equal(f.state().error, false)
+    f.reply(1, ["current-all"])
+    await all
+    assert.deepEqual(
+        f.state().items.map((item) => item.path),
+        ["current-all"],
+    )
+})

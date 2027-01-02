@@ -42,6 +42,10 @@
 
     let activeAlbum = $state<number | null>(null)
     let favoritesOnly = $state(false)
+    const albumAvailable = $derived(
+        activeAlbum === null ||
+            albums.some((album) => album.id === activeAlbum),
+    )
     let browse = $state<BrowseState>({
         items: [],
         total: 0,
@@ -115,12 +119,13 @@
 
     const load = (reset: boolean) => {
         if (reset) selectionAnchor = null
-        return loader.load(reset, activeAlbum, favoritesOnly)
+        return loader.load(reset, activeAlbum, favoritesOnly, albumAvailable)
     }
 
     $effect(() => {
         void activeAlbum
         void favoritesOnly
+        void albumAvailable
         void load(true)
     })
 
@@ -215,7 +220,7 @@
         </div>
     </div>
 
-    {#if albums.length > 0}
+    {#if albums.length > 0 || activeAlbum !== null}
         <div
             class="flex gap-1.5 overflow-x-auto border-b border-line px-4 py-2"
         >
@@ -247,7 +252,14 @@
     {/if}
 
     <div class="min-h-0 flex-1 overflow-y-auto p-3">
-        {#if items.length === 0 && loading}
+        {#if !albumAvailable}
+            <div
+                class="grid h-full place-items-center text-xs text-muted"
+                role="status"
+            >
+                This album is no longer available. Choose All or another album.
+            </div>
+        {:else if items.length === 0 && loading}
             <div class="grid h-full place-items-center text-muted">
                 <LoaderCircle
                     size={22}

@@ -44,8 +44,25 @@ export function createBrowseLoader(
         reset: boolean,
         albumId: number | null,
         favoritesOnly: boolean,
+        albumAvailable = true,
     ) {
         if (disposed) return
+        // The selected album can disappear from the current library while
+        // a browse page is pending. Invalidate its cursor and visible rows
+        // without silently broadening the explicitly selected album to All.
+        if (albumId !== null && !albumAvailable) {
+            generation++
+            activeQuery = null
+            indexByPath.clear()
+            update({
+                items: [],
+                total: 0,
+                nextOffset: 0,
+                loading: false,
+                error: false,
+            })
+            return
+        }
         // A paging cursor belongs to one query. A filter change between the
         // UI's reset and load-more calls must never reuse the old cursor or
         // leave a pending request for the previous query in control.
