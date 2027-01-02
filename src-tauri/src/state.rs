@@ -1843,7 +1843,22 @@ impl State {
             };
         };
 
-        let album_set = album_id.and_then(|id| album_paths.get(&id));
+        // An explicitly selected album that vanished is empty, not All.
+        let album_set = match album_id {
+            None => None,
+            Some(id) => match album_paths.get(&id) {
+                Some(set) => Some(set),
+                None => {
+                    return BrowsePage {
+                        items: Vec::new(),
+                        total: 0,
+                        offset,
+                        limit: limit.clamp(1, 200),
+                        albums: albums.clone(),
+                    };
+                }
+            },
+        };
         let mut filtered: Vec<&Media> = media
             .iter()
             .filter(|file| {
@@ -3092,6 +3107,58 @@ mod tests {
             still: None,
             classification: MediaClassification::default(),
             metadata: MediaMetadata::default(),
+        }
+    }
+
+    #[test]
+    fn browse_does_not_expand_missing_album_to_all_media() {
+        let mut state = state(vec![phone("a")]);
+        let mut favorite = media("/DCIM/100APPLE/A.JPG", 1);
+        favorite.classification.favorite = true;
+        let outside = media("/DCIM/100APPLE/B.JPG", 2);
+        let mut trashed = media("/DCIM/100APPLE/C.JPG", 3);
+        trashed.classification.trashed = true;
+        let mut live_clip = media("/DCIM/100APPLE/A.MOV", 4);
+        live_clip.classification.live_video = true;
+        let albums = vec![
+            AlbumInfo {
+                id: 7,
+                name: "Selected".into(),
+                count: 1,
+            },
+            AlbumInfo {
+                id: 8,
+                name: "Empty".into(),
+                count: 0,
+            },
+        ];
+        let album_paths = HashMap::from([
+            (7, HashSet::from(["/dcim/100apple/a.jpg".into()])),
+            (8, HashSet::new()),
+        ]);
+        let ticket = ticket(&state);
+        state.roll_read_with_albums(
+            ticket,
+            Ok(vec![favorite, outside, trashed, live_clip]),
+            albums.clone(),
+            album_paths,
+        );
+
+        assert_eq!(state.browse(None, false, 0, 10).total, 2);
+        assert_eq!(state.browse(None, true, 0, 10).total, 1);
+        let selected = state.browse(Some(7), false, 0, 10);
+        assert_eq!(selected.total, 1);
+        assert_eq!(selected.items[0].path, "/DCIM/100APPLE/A.JPG");
+        assert_eq!(state.browse(Some(8), false, 0, 10).total, 0);
+
+        for favorites_only in [false, true] {
+            let stale = state.browse(Some(999), favorites_only, 1, 1000);
+            assert_eq!(stale.total, 0);
+            assert!(stale.items.is_empty());
+            assert_eq!(stale.offset, 1);
+            assert_eq!(stale.limit, 200);
+            assert_eq!(stale.albums, albums);
+            assert_eq!(state.browse(Some(999), favorites_only, 0, 0).limit, 1);
         }
     }
 
