@@ -152,7 +152,7 @@
 
     function deselectOutsideLoaded() {
         if (loading || outsideSelected === 0) return
-        selected = keepLoadedSelection(selected, loadedPaths)
+        selected = keepLoadedSelection(selected, loadedPaths, selectedPaths)
         selectionAnchor = null
     }
 

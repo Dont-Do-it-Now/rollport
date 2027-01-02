@@ -248,7 +248,24 @@ export function countOutsideLoaded(
 export function keepLoadedSelection(
     selected: Record<string, boolean>,
     loadedPaths: ReadonlySet<string>,
+    selectedPaths?: readonly string[],
 ): Record<string, boolean> {
+    // The browser already derives an ordered list of selected own paths
+    // for its count and outside-view status. Reuse that snapshot rather
+    // than allocate entries for every previous toggle (including false).
+    // Small selections are already cheap in V8's native entries path.
+    // Keep that path below the measured large-selection crossover.
+    if (selectedPaths !== undefined && selectedPaths.length >= 1024) {
+        const kept: [string, boolean][] = []
+        for (const path of selectedPaths)
+            if (
+                Object.prototype.propertyIsEnumerable.call(selected, path) &&
+                selected[path] === true &&
+                loadedPaths.has(path)
+            )
+                kept.push([path, true])
+        return Object.fromEntries(kept)
+    }
     return Object.fromEntries(
         Object.entries(selected).filter(
             ([path, checked]) => checked === true && loadedPaths.has(path),

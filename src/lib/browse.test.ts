@@ -687,3 +687,138 @@ test("a stale album failure cannot replace a new All page", async () => {
         ["current-all"],
     )
 })
+
+test("keep-loaded preserves own enumerable property semantics and numeric key order", async () => {
+    const { keepLoadedSelection } = await import("./browse.ts")
+    const selected = Object.create({ inherited: true }) as Record<
+        string,
+        boolean
+    >
+    for (const path of [
+        "z",
+        "10",
+        "2",
+        "__proto__",
+        "constructor",
+        "toString",
+        "outside",
+    ])
+        Object.defineProperty(selected, path, { value: true, enumerable: true })
+    Object.defineProperty(selected, "hidden", {
+        value: true,
+        enumerable: false,
+    })
+    Object.defineProperty(selected, "false", { value: false, enumerable: true })
+    for (let i = 0; i < 1024; i++)
+        Object.defineProperty(selected, `outside/${i}`, {
+            value: true,
+            enumerable: true,
+        })
+    const loaded = new Set([
+        "z",
+        "10",
+        "2",
+        "__proto__",
+        "constructor",
+        "toString",
+        "inherited",
+        "hidden",
+        "false",
+    ])
+    const expected = Object.fromEntries(
+        Object.entries(selected).filter(
+            ([path, value]) => value === true && loaded.has(path),
+        ),
+    )
+    const actual = keepLoadedSelection(
+        selected,
+        loaded,
+        Object.keys(selected).filter((path) => selected[path]),
+    )
+    assert.deepEqual(Object.keys(actual), [
+        "2",
+        "10",
+        "z",
+        "__proto__",
+        "constructor",
+        "toString",
+    ])
+    assert.deepEqual(actual, expected)
+    assert.equal(Object.getPrototypeOf(actual), Object.prototype)
+    assert.deepEqual(Object.getOwnPropertyDescriptor(actual, "__proto__"), {
+        value: true,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+    })
+    assert.equal(Object.hasOwn(actual, "inherited"), false)
+    assert.equal(Object.hasOwn(actual, "hidden"), false)
+})
+
+test("keep-loaded exact output for many synthetic selection shapes", async () => {
+    const { keepLoadedSelection } = await import("./browse.ts")
+    let seed = 27
+    const random = (max: number) => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+        return seed % max
+    }
+    for (let trial = 0; trial < 500; trial++) {
+        const length = trial < 400 ? random(200) : 1800 + random(700)
+        const entries = Array.from(
+            { length },
+            (_, i) =>
+                [
+                    i % 7 === 0 ? `synthetic/${i}` : String(i),
+                    random(3) !== 0,
+                ] as const,
+        )
+        const selected = Object.fromEntries(entries)
+        const loaded = new Set(
+            entries.filter(() => random(2) === 0).map(([path]) => path),
+        )
+        const expected = Object.fromEntries(
+            Object.entries(selected).filter(
+                ([path, value]) => value === true && loaded.has(path),
+            ),
+        )
+        const actual = keepLoadedSelection(
+            selected,
+            loaded,
+            Object.keys(selected).filter((path) => selected[path]),
+        )
+        assert.deepEqual(keepLoadedSelection(selected, loaded), expected)
+        assert.deepEqual(Object.keys(actual), Object.keys(expected))
+        assert.deepEqual(actual, expected)
+    }
+})
+
+test("prefiltered selection snapshot never promotes false, stale or inherited paths", async () => {
+    const { keepLoadedSelection } = await import("./browse.ts")
+    const selected = Object.assign(Object.create({ inherited: true }), {
+        keep: true,
+        unchecked: false,
+    }) as Record<string, boolean>
+    Object.defineProperty(selected, "hidden", {
+        value: true,
+        enumerable: false,
+    })
+    const loaded = new Set([
+        "keep",
+        "unchecked",
+        "inherited",
+        "stale",
+        "hidden",
+    ])
+    assert.deepEqual(
+        keepLoadedSelection(selected, loaded, [
+            "keep",
+            "unchecked",
+            "inherited",
+            "hidden",
+            "stale",
+            "keep",
+            ...Array.from({ length: 1024 }, (_, i) => `stale/${i}`),
+        ]),
+        { keep: true },
+    )
+})
