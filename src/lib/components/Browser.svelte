@@ -6,7 +6,8 @@
         dialogFocusTarget,
         handleBrowseGridKey,
         updateBrowseSelection,
-        countOutsideLoaded,
+        loadedBrowseSizes,
+        summarizeLoadedSelection,
         keepLoadedSelection,
         removeLoadedSelection,
         type BrowseState,
@@ -65,10 +66,11 @@
     const selectedPaths = $derived(
         Object.keys(selected).filter((path) => selected[path]),
     )
-    const loadedPaths = $derived(new Set(items.map((item) => item.path)))
-    const outsideSelected = $derived(
-        countOutsideLoaded(selectedPaths, loadedPaths),
+    const loadedPaths = $derived(loadedBrowseSizes(items))
+    const selectionSummary = $derived(
+        summarizeLoadedSelection(selectedPaths, loadedPaths, selected),
     )
+    const outsideSelected = $derived(selectionSummary.outsideCount)
     const thumb = (path: string) => convertFileSrc(`${udid}${path}`, "thumb")
 
     const loader = createBrowseLoader(
@@ -409,6 +411,23 @@
                 class="text-xs text-muted tabular-nums"
             >
                 <span>{count(selectedPaths.length)} selected</span>
+                {#if !loading && selectionSummary.loadedCount > 0}
+                    <span
+                        title="Reported source sizes of loaded selected items; export size may differ."
+                    >
+                        · {#if selectionSummary.knownBytes === null || selectionSummary.unknownCount === selectionSummary.loadedCount}
+                            Loaded source size unavailable
+                        {:else if selectionSummary.unknownCount > 0}
+                            {size(selectionSummary.knownBytes)} known loaded source
+                            size · {count(selectionSummary.unknownCount)}
+                            {selectionSummary.unknownCount === 1
+                                ? "size"
+                                : "sizes"} unavailable
+                        {:else}
+                            {size(selectionSummary.knownBytes)} loaded source size
+                        {/if}
+                    </span>
+                {/if}
                 {#if outsideSelected > 0}
                     {#if loading}<span>
                             · view loading; selection retained</span

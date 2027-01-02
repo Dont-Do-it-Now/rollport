@@ -958,3 +958,161 @@ test("remove-loaded snapshot ignores false, inherited and non-enumerable values"
         { outside: true },
     )
 })
+
+test("loaded source size summary keeps outside selection separate from known bytes", async () => {
+    const { loadedBrowseSizes, summarizeLoadedSelection } =
+        await import("./browse.ts")
+    const sizes = loadedBrowseSizes([
+        { path: "a", size: 1200 },
+        { path: "b", size: 3000 },
+        { path: "c", size: 0 },
+        { path: "a", size: 1500 },
+        { path: "__proto__", size: 1 },
+    ])
+    assert.deepEqual(
+        summarizeLoadedSelection(["a", "c", "__proto__", "outside"], sizes),
+        {
+            outsideCount: 1,
+            loadedCount: 3,
+            unknownCount: 0,
+            knownBytes: 1501,
+        },
+    )
+    assert.deepEqual(summarizeLoadedSelection(["outside"], sizes), {
+        outsideCount: 1,
+        loadedCount: 0,
+        unknownCount: 0,
+        knownBytes: 0,
+    })
+    assert.deepEqual(summarizeLoadedSelection([], sizes), {
+        outsideCount: 0,
+        loadedCount: 0,
+        unknownCount: 0,
+        knownBytes: 0,
+    })
+})
+
+test("loaded source size summary never treats invalid or overflow sizes as exact", async () => {
+    const { loadedBrowseSizes, summarizeLoadedSelection } =
+        await import("./browse.ts")
+    const sizes = loadedBrowseSizes([
+        { path: "known", size: 2500 },
+        { path: "nan", size: NaN },
+        { path: "negative", size: -1 },
+        { path: "fraction", size: 1.5 },
+        { path: "infinite", size: Infinity },
+        { path: "unsafe", size: Number.MAX_SAFE_INTEGER + 1 },
+        { path: "huge", size: Number.MAX_SAFE_INTEGER },
+    ])
+    assert.deepEqual(
+        summarizeLoadedSelection(
+            [
+                "known",
+                "nan",
+                "negative",
+                "fraction",
+                "infinite",
+                "unsafe",
+                "outside",
+            ],
+            sizes,
+        ),
+        {
+            outsideCount: 1,
+            loadedCount: 6,
+            unknownCount: 5,
+            knownBytes: 2500,
+        },
+    )
+    assert.deepEqual(
+        summarizeLoadedSelection(["known", "huge", "nan"], sizes),
+        {
+            outsideCount: 0,
+            loadedCount: 3,
+            unknownCount: 1,
+            knownBytes: null,
+        },
+    )
+})
+
+test("loaded size index preserves existing outside and scope selection behavior", async () => {
+    const {
+        loadedBrowseSizes,
+        summarizeLoadedSelection,
+        countOutsideLoaded,
+        keepLoadedSelection,
+        removeLoadedSelection,
+    } = await import("./browse.ts")
+    let seed = 2301
+    const rnd = (n: number) => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+        return seed % n
+    }
+    for (let i = 0; i < 500; i++) {
+        const items = Array.from({ length: rnd(100) }, () => ({
+            path: "item/" + rnd(75),
+            size: rnd(100000),
+        }))
+        const sizes = loadedBrowseSizes(items)
+        const paths = new Set(items.map((item) => item.path))
+        const selected = Object.fromEntries(
+            Array.from({ length: rnd(100) }, () => [
+                "item/" + rnd(120),
+                rnd(3) > 0,
+            ]),
+        )
+        const checked = Object.keys(selected).filter((path) => selected[path])
+        const expected = checked.filter((path) => paths.has(path))
+        const summary = summarizeLoadedSelection(checked, sizes)
+        assert.deepEqual(
+            summarizeLoadedSelection(checked, sizes, selected),
+            summary,
+        )
+        assert.equal(summary.outsideCount, countOutsideLoaded(checked, paths))
+        assert.equal(summary.loadedCount, expected.length)
+        assert.equal(summary.unknownCount, 0)
+        assert.equal(
+            summary.knownBytes,
+            expected.reduce((total, path) => total + (sizes.get(path) ?? 0), 0),
+        )
+        assert.deepEqual(
+            keepLoadedSelection(selected, sizes, checked),
+            keepLoadedSelection(selected, paths, checked),
+        )
+        assert.deepEqual(
+            removeLoadedSelection(selected, sizes, checked),
+            removeLoadedSelection(selected, paths, checked),
+        )
+    }
+})
+
+test("small loaded index uses only own enumerable checked paths from the same large selection", async () => {
+    const { loadedBrowseSizes, summarizeLoadedSelection } =
+        await import("./browse.ts")
+    const selected = Object.assign(Object.create({ inherited: true }), {
+        checked: true,
+        unchecked: false,
+        ...Object.fromEntries(
+            Array.from({ length: 100 }, (_, i) => ["outside/" + i, true]),
+        ),
+    })
+    Object.defineProperty(selected, "hidden", { value: true })
+    Object.defineProperty(selected, "__proto__", {
+        value: true,
+        enumerable: true,
+    })
+    const sizes = loadedBrowseSizes([
+        { path: "inherited", size: 1000 },
+        { path: "unchecked", size: 1000 },
+        { path: "hidden", size: 1000 },
+        { path: "checked", size: Number.MAX_SAFE_INTEGER },
+        { path: "__proto__", size: 0 },
+    ])
+    const checked = Object.keys(selected).filter((path) => selected[path])
+    assert.deepEqual(summarizeLoadedSelection(checked, sizes, selected), {
+        outsideCount: 100,
+        loadedCount: 2,
+        unknownCount: 0,
+        knownBytes: Number.MAX_SAFE_INTEGER,
+    })
+})

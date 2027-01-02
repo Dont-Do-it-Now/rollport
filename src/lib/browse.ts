@@ -236,9 +236,71 @@ export function updateBrowseSelection(
     }
 }
 
+// One path index replaces the browser's previous path-only set. Sizes
+// are source metadata for loaded items, never a promise of export size.
+export function loadedBrowseSizes(
+    items: readonly Pick<BrowseItem, "path" | "size">[],
+): Map<string, number | null> {
+    const sizes = new Map<string, number | null>()
+    for (const item of items) {
+        const bytes = item.size
+        sizes.set(
+            item.path,
+            Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : null,
+        )
+    }
+    return sizes
+}
+
+export function summarizeLoadedSelection(
+    selectedPaths: readonly string[],
+    loadedSizes: ReadonlyMap<string, number | null>,
+    selected?: Readonly<Record<string, boolean>>,
+): {
+    outsideCount: number
+    loadedCount: number
+    unknownCount: number
+    knownBytes: number | null
+} {
+    let loadedCount = 0
+    let unknownCount = 0
+    let totalBytes = 0
+    function include(bytes: number | null) {
+        loadedCount++
+        if (bytes === null) unknownCount++
+        else totalBytes += bytes
+    }
+    // When a large cross-album selection is shown in a small loaded view,
+    // the caller's selected record and paths are the same current snapshot.
+    // Walk the smaller index rather than every offscreen selected path.
+    if (selected !== undefined && loadedSizes.size < selectedPaths.length) {
+        for (const [path, bytes] of loadedSizes)
+            if (
+                selected[path] === true &&
+                Object.prototype.propertyIsEnumerable.call(selected, path)
+            )
+                include(bytes)
+    } else {
+        for (const path of selectedPaths) {
+            // Invalid sizes are stored as null, so undefined means absent.
+            const bytes = loadedSizes.get(path)
+            if (bytes !== undefined) include(bytes)
+        }
+    }
+    return {
+        outsideCount: selectedPaths.length - loadedCount,
+        loadedCount,
+        unknownCount,
+        // All included sizes are nonnegative safe integers. Once the running
+        // sum exceeds the safe range it cannot become safe again, so only
+        // validate the aggregate once instead of on every selected item.
+        knownBytes: Number.isSafeInteger(totalBytes) ? totalBytes : null,
+    }
+}
+
 export function countOutsideLoaded(
     selectedPaths: readonly string[],
-    loadedPaths: ReadonlySet<string>,
+    loadedPaths: Pick<ReadonlySet<string>, "has">,
 ): number {
     let outside = 0
     for (const path of selectedPaths) if (!loadedPaths.has(path)) outside++
@@ -247,7 +309,7 @@ export function countOutsideLoaded(
 
 export function keepLoadedSelection(
     selected: Record<string, boolean>,
-    loadedPaths: ReadonlySet<string>,
+    loadedPaths: Pick<ReadonlySet<string>, "has">,
     selectedPaths?: readonly string[],
 ): Record<string, boolean> {
     return filterLoadedSelection(selected, loadedPaths, true, selectedPaths)
@@ -257,7 +319,7 @@ export function keepLoadedSelection(
 // across other albums/filters/pages. Do not alter or load media.
 export function removeLoadedSelection(
     selected: Record<string, boolean>,
-    loadedPaths: ReadonlySet<string>,
+    loadedPaths: Pick<ReadonlySet<string>, "has">,
     selectedPaths?: readonly string[],
 ): Record<string, boolean> {
     return filterLoadedSelection(selected, loadedPaths, false, selectedPaths)
@@ -265,7 +327,7 @@ export function removeLoadedSelection(
 
 function filterLoadedSelection(
     selected: Record<string, boolean>,
-    loadedPaths: ReadonlySet<string>,
+    loadedPaths: Pick<ReadonlySet<string>, "has">,
     keepLoaded: boolean,
     selectedPaths?: readonly string[],
 ): Record<string, boolean> {
