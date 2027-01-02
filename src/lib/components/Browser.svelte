@@ -280,7 +280,8 @@
                         type="button"
                         aria-pressed={checked}
                         aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home End Control+Home Control+End"
-                        onkeydown={(event) => handleBrowseGridKey(event, itemIndex)}
+                        onkeydown={(event) =>
+                            handleBrowseGridKey(event, itemIndex)}
                         onclick={(event) => toggle(item.path, event.shiftKey)}
                         title={`${item.name} · ${size(item.size)}`}
                         class="group relative aspect-square overflow-hidden rounded-lg border bg-subtle transition-all {checked
