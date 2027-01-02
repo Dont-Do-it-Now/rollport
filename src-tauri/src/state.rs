@@ -1859,35 +1859,75 @@ impl State {
                 }
             },
         };
-        let mut filtered: Vec<&Media> = media
-            .iter()
-            .filter(|file| {
-                !file.classification.trashed
-                    && !file.is_live_video()
-                    && (!favorites_only || file.classification.favorite)
-                    && album_set.is_none_or(|set| set.contains(&file.path.to_lowercase()))
-            })
-            .collect();
-        filtered.sort_by_key(|file| std::cmp::Reverse(file.taken()));
-
-        let total = filtered.len();
+        let matches = |file: &Media| {
+            !file.classification.trashed
+                && !file.is_live_video()
+                && (!favorites_only || file.classification.favorite)
+                && album_set.is_none_or(|set| set.contains(&file.path.to_lowercase()))
+        };
+        let item = |file: &Media| BrowseItem {
+            path: file.path.clone(),
+            name: crate::phone::name_of(&file.path).to_string(),
+            size: file.size,
+            mtime: file.taken().and_utc().timestamp(),
+            is_video: file.is_video(),
+            is_live_video: file.is_live_video(),
+            favorite: file.classification.favorite,
+            hidden: file.classification.hidden,
+            edited: file.classification.edited,
+        };
         let limit = limit.clamp(1, 200);
-        let items = filtered
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|file| BrowseItem {
-                path: file.path.clone(),
-                name: crate::phone::name_of(&file.path).to_string(),
-                size: file.size,
-                mtime: file.taken().and_utc().timestamp(),
-                is_video: file.is_video(),
-                is_live_video: file.is_live_video(),
-                favorite: file.classification.favorite,
-                hidden: file.classification.hidden,
-                edited: file.classification.edited,
-            })
-            .collect();
+        let wanted = offset.saturating_add(limit);
+        let (total, items) = if media.len() >= 1024 && wanted <= 1024 {
+            // Only the best prefix is needed for a shallow page. Keep the
+            // original input index as a secondary key, matching the stable
+            // timestamp sort even when many photos share the same second.
+            let mut best = std::collections::BinaryHeap::with_capacity(wanted);
+            let mut total = 0;
+            // The same keys are ranked either way. Walk oldest-first snapshots
+            // backwards so monotone input does not replace the heap at every row.
+            let backwards = media[0].taken() < media[media.len() - 1].taken();
+            for step in 0..media.len() {
+                let index = if backwards {
+                    media.len() - 1 - step
+                } else {
+                    step
+                };
+                let file = &media[index];
+                if !matches(file) {
+                    continue;
+                }
+                total += 1;
+                let rank = (std::cmp::Reverse(file.taken()), index);
+                if best.len() < wanted {
+                    best.push(rank);
+                } else if let Some(mut worst) = best.peek_mut()
+                    && rank < *worst
+                {
+                    *worst = rank;
+                }
+            }
+            let items = best
+                .into_sorted_vec()
+                .into_iter()
+                .skip(offset)
+                .map(|(_, index)| item(&media[index]))
+                .collect();
+            (total, items)
+        } else {
+            let mut filtered: Vec<&Media> = media.iter().filter(|file| matches(file)).collect();
+            let total = filtered.len();
+            if offset < total {
+                filtered.sort_by_key(|file| std::cmp::Reverse(file.taken()));
+            }
+            let items = filtered
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(item)
+                .collect();
+            (total, items)
+        };
 
         BrowsePage {
             items,
@@ -3159,6 +3199,83 @@ mod tests {
             assert_eq!(stale.limit, 200);
             assert_eq!(stale.albums, albums);
             assert_eq!(state.browse(Some(999), favorites_only, 0, 0).limit, 1);
+        }
+    }
+
+    #[test]
+    fn browse_shallow_pages_preserve_stable_timestamp_ties_and_filters() {
+        for backwards in [false, true] {
+            let mut state = state(vec![phone("a")]);
+            let mut files = Vec::new();
+            let mut album_set = HashSet::new();
+            for index in 0..4096 {
+                let mut file = media(&format!("/DCIM/{index:04}.JPG"), index as u64);
+                let seconds = if backwards {
+                    index / 4
+                } else {
+                    (index * 37) % 113
+                };
+                file.mtime =
+                    when("2026-09-02 15:04:11") + chrono::Duration::seconds(seconds as i64);
+                file.classification.favorite = index % 2 == 0;
+                file.classification.trashed = index % 31 == 0;
+                file.classification.live_video = index % 37 == 0;
+                if index % 3 == 0 {
+                    album_set.insert(file.path.to_lowercase());
+                }
+                files.push(file);
+            }
+            let mut expected = Vec::new();
+            for (album, favorites) in [
+                (None, false),
+                (None, true),
+                (Some(7), false),
+                (Some(7), true),
+            ] {
+                let mut rows: Vec<_> = files
+                    .iter()
+                    .filter(|file| {
+                        !file.classification.trashed
+                            && !file.is_live_video()
+                            && (!favorites || file.classification.favorite)
+                            && (album.is_none() || album_set.contains(&file.path.to_lowercase()))
+                    })
+                    .collect();
+                rows.sort_by_key(|file| std::cmp::Reverse(file.taken()));
+                expected.push((
+                    album,
+                    favorites,
+                    rows.iter()
+                        .map(|file| file.path.clone())
+                        .collect::<Vec<_>>(),
+                ));
+            }
+            let ticket = ticket(&state);
+            state.roll_read_with_albums(
+                ticket,
+                Ok(files),
+                vec![AlbumInfo {
+                    id: 7,
+                    name: "Synthetic".into(),
+                    count: album_set.len(),
+                }],
+                HashMap::from([(7, album_set)]),
+            );
+            for (album, favorites, paths) in expected {
+                for offset in [0, 30, 300, 964, 1000, 4096, usize::MAX] {
+                    for limit in [0, 60, 200, 999] {
+                        let page = state.browse(album, favorites, offset, limit);
+                        let bounded = limit.clamp(1, 200);
+                        assert_eq!(page.total, paths.len());
+                        assert_eq!(page.offset, offset);
+                        assert_eq!(page.limit, bounded);
+                        assert_eq!(
+                            page.items.iter().map(|item| &item.path).collect::<Vec<_>>(),
+                            paths.iter().skip(offset).take(bounded).collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
         }
     }
 
