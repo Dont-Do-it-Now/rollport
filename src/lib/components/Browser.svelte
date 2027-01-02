@@ -97,23 +97,14 @@
             return
         }
         if (event.key !== "Tab") return
-        const focusable = Array.from(
-            dialog.querySelectorAll<HTMLElement>(
-                'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-            ),
-        ).filter(
-            (element) =>
-                element.tabIndex >= 0 && element.getClientRects().length > 0,
-        )
-        const active = focusable.indexOf(document.activeElement as HTMLElement)
-        const target = dialogFocusTarget(
-            active,
-            focusable.length,
+        const { handled, target } = dialogFocusTarget(
+            dialog,
+            document.activeElement,
             event.shiftKey,
         )
-        if (!focusable.length || target !== null) {
+        if (handled) {
             event.preventDefault()
-            if (target !== null) focusable[target]?.focus()
+            target?.focus()
         }
     }
 

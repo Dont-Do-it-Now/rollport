@@ -159,16 +159,40 @@ export function createBrowseLoader(
 // Return only wrap targets; ordinary Tab movement is left to the browser.
 // Independent modal behavior compared with Radix Dialog focus scope (MIT).
 // https://github.com/radix-ui/primitives/blob/c86dc05ec93f24ef1a1475d551124abd7335365a/packages/react/dialog/src/dialog.tsx
+const dialogFocusable =
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
 export function dialogFocusTarget(
-    activeIndex: number,
-    count: number,
+    dialog: HTMLElement,
+    active: Element | null,
     reverse: boolean,
-): number | null {
-    if (count <= 0) return null
-    if (activeIndex < 0) return reverse ? count - 1 : 0
-    if (reverse && activeIndex === 0) return count - 1
-    if (!reverse && activeIndex === count - 1) return 0
-    return null
+): { handled: boolean; target: HTMLElement | null } {
+    const candidates = dialog.querySelectorAll<HTMLElement>(dialogFocusable)
+    const visible = (element: HTMLElement) =>
+        element.tabIndex >= 0 && element.getClientRects().length > 0
+    const boundary = (fromEnd: boolean) => {
+        for (let i = 0; i < candidates.length; i++) {
+            const element = candidates[fromEnd ? candidates.length - 1 - i : i]
+            if (element && visible(element)) return element
+        }
+        return null
+    }
+
+    // No need to measure every loaded thumbnail to discover a wrap edge.
+    // Check the edge in the direction of travel, then the current element;
+    // measure the other edge only when focus needs to be redirected.
+    const edge = boundary(!reverse)
+    if (!edge) return { handled: true, target: null }
+    if (
+        active === edge ||
+        !active ||
+        active === dialog ||
+        !dialog.contains(active) ||
+        !active.matches(dialogFocusable) ||
+        !visible(active as HTMLElement)
+    )
+        return { handled: true, target: boundary(reverse) }
+    return { handled: false, target: null }
 }
 
 // Loaded-item range selection as independently compared with Immich's timeline.

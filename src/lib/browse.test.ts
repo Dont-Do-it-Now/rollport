@@ -222,15 +222,54 @@ test("duplicate entries in first page and a wrong response offset are handled sa
     )
 })
 
-test("modal focus cycles at first/last and recovers from outside focus", async () => {
+test("modal focus cycles at first/last and recovers from outside focus without measuring all thumbnails", async () => {
     const { dialogFocusTarget } = await import("./browse.ts")
-    assert.equal(dialogFocusTarget(0, 4, true), 3)
-    assert.equal(dialogFocusTarget(3, 4, false), 0)
-    assert.equal(dialogFocusTarget(1, 4, false), null)
-    assert.equal(dialogFocusTarget(-1, 4, false), 0)
-    assert.equal(dialogFocusTarget(-1, 4, true), 3)
-    assert.equal(dialogFocusTarget(0, 1, false), 0)
-    assert.equal(dialogFocusTarget(0, 0, false), null)
+    let measurements = 0
+    const element = (tabIndex = 0, shown = true, matches = true) => ({
+        tabIndex,
+        getClientRects() {
+            measurements++
+            return { length: shown ? 1 : 0 }
+        },
+        matches: () => matches,
+    })
+    const hidden = element(0, false)
+    const negative = element(-1)
+    const first = element()
+    const last = element()
+    const rows = Array.from({ length: 4000 }, () => element())
+    const candidates = [hidden, negative, first, ...rows, last, hidden]
+    const dialog = {
+        querySelectorAll: () => candidates,
+        contains: (candidate: unknown) =>
+            candidates.includes(candidate as typeof first),
+    } as unknown as HTMLElement
+    const target = (active: unknown, reverse: boolean) => {
+        measurements = 0
+        const result = dialogFocusTarget(dialog, active as Element, reverse)
+        assert.ok(measurements <= 5, `Measured ${measurements} rectangles`)
+        return result
+    }
+    assert.deepEqual(target(first, true), { handled: true, target: last })
+    assert.deepEqual(target(last, false), { handled: true, target: first })
+    assert.deepEqual(target(rows[2000], false), {
+        handled: false,
+        target: null,
+    })
+    assert.deepEqual(target(rows[2000], true), { handled: false, target: null })
+    assert.deepEqual(target(element(), false), { handled: true, target: first })
+    assert.deepEqual(target(element(), true), { handled: true, target: last })
+    assert.deepEqual(target(hidden, true), { handled: true, target: last })
+    assert.deepEqual(target(negative, false), { handled: true, target: first })
+    assert.deepEqual(target(dialog, false), { handled: true, target: first })
+    assert.deepEqual(target(null, true), { handled: true, target: last })
+    candidates.splice(0, candidates.length, first)
+    assert.deepEqual(target(first, false), { handled: true, target: first })
+    assert.deepEqual(target(first, true), { handled: true, target: first })
+    candidates.splice(0, candidates.length, hidden, negative)
+    assert.deepEqual(target(null, false), { handled: true, target: null })
+    candidates.splice(0)
+    assert.deepEqual(target(null, false), { handled: true, target: null })
 })
 
 test("later overlapping page refreshes item metadata without changing path order", async () => {
