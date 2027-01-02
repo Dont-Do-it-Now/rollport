@@ -479,3 +479,109 @@ test("changed query supersedes a pending page even when called as load-more", as
         ["favorite"],
     )
 })
+
+test("malformed page counts cannot publish partial state or advance the browse cursor", async () => {
+    const f = fixture()
+    const first = f.loader.load(true, null, false)
+    f.reply(0, ["a", "b"], 4)
+    await first
+
+    const malformed: Partial<BrowsePage>[] = [
+        { total: Number.NaN },
+        { total: Infinity },
+        { total: -1 },
+        { total: 3.5 },
+        { total: Number.MAX_SAFE_INTEGER + 1 },
+        { total: 3 },
+        { limit: 0 },
+        { limit: 1 },
+        { limit: 2.5 },
+        { limit: Number.MAX_SAFE_INTEGER + 1 },
+        { items: [item("c"), item("d"), item("e")], total: 5, limit: 3 },
+    ]
+    for (const change of malformed) {
+        const next = f.loader.load(false, null, false)
+        const request = f.request(f.pending.length - 1)
+        assert.equal(request.query.offset, 2)
+        request.resolve({
+            items: [item("c"), item("d")],
+            total: 4,
+            offset: 2,
+            limit: 2,
+            albums: [],
+            ...change,
+        })
+        await next
+        assert.equal(f.state().error, true)
+        assert.equal(f.state().loading, false)
+        assert.equal(f.state().nextOffset, 2)
+        assert.equal(f.state().total, 4)
+        assert.deepEqual(
+            f.state().items.map((row) => row.path),
+            ["a", "b"],
+        )
+    }
+    const retry = f.loader.load(false, null, false)
+    f.reply(f.pending.length - 1, ["c", "d"], 4)
+    await retry
+    assert.equal(f.state().error, false)
+    assert.equal(f.state().nextOffset, 4)
+    assert.deepEqual(
+        f.state().items.map((row) => row.path),
+        ["a", "b", "c", "d"],
+    )
+})
+
+test("missing or non-string path keys cannot pollute selection rows or staged path indices", async () => {
+    const f = fixture()
+    const first = f.loader.load(true, null, false)
+    f.reply(0, ["a", "b"], 4)
+    await first
+    for (const path of ["", undefined, null, 7]) {
+        const next = f.loader.load(false, null, false)
+        const request = f.request(f.pending.length - 1)
+        assert.equal(request.query.offset, 2)
+        request.resolve({
+            items: [
+                item("c"),
+                { ...item("wrong"), path } as unknown as BrowseItem,
+            ],
+            total: 4,
+            offset: 2,
+            limit: 2,
+            albums: [],
+        })
+        await next
+        assert.equal(f.state().error, true)
+        assert.equal(f.state().nextOffset, 2)
+        assert.deepEqual(
+            f.state().items.map((row) => row.path),
+            ["a", "b"],
+        )
+    }
+    const retry = f.loader.load(false, null, false)
+    f.reply(f.pending.length - 1, ["c", "d"], 4)
+    await retry
+    assert.equal(f.state().error, false)
+    assert.deepEqual(
+        f.state().items.map((row) => row.path),
+        ["a", "b", "c", "d"],
+    )
+})
+
+test("a library that shrinks before load-more may return an empty page past its new total", async () => {
+    const f = fixture()
+    const first = f.loader.load(true, null, false)
+    f.reply(0, ["a", "b"], 4)
+    await first
+    const next = f.loader.load(false, null, false)
+    f.reply(1, [], 1)
+    await next
+    assert.equal(f.state().error, false)
+    assert.equal(f.state().nextOffset, 2)
+    assert.equal(f.state().total, 1)
+    assert.deepEqual(
+        f.state().items.map((row) => row.path),
+        ["a", "b"],
+    )
+})

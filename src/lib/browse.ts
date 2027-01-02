@@ -79,8 +79,21 @@ export function createBrowseLoader(
                 limit,
             })
             if (current()) {
+                // Rust publishes a bounded page from one library snapshot.
+                // Reject impossible counts before touching the cursor or index;
+                // a shorter non-empty page and a library shrink remain valid.
                 if (
                     page.offset !== offset ||
+                    !Number.isSafeInteger(page.total) ||
+                    page.total < 0 ||
+                    !Number.isSafeInteger(page.limit) ||
+                    page.limit <= 0 ||
+                    !Array.isArray(page.items) ||
+                    page.items.length > page.limit ||
+                    (Number.isSafeInteger(limit) &&
+                        limit > 0 &&
+                        page.items.length > limit) ||
+                    page.items.length > Math.max(0, page.total - offset) ||
                     (!page.items.length && offset < page.total)
                 )
                     throw new Error("Incomplete browse page")
@@ -91,6 +104,8 @@ export function createBrowseLoader(
                 // later item must not corrupt the index for a retry.
                 const newIndices = new Map<string, number>()
                 for (const item of page.items) {
+                    if (typeof item?.path !== "string" || !item.path.length)
+                        throw new Error("Invalid browse item path")
                     const known =
                         indexByPath.get(item.path) ?? newIndices.get(item.path)
                     if (known !== undefined) merged[known] = item
